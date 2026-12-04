@@ -38,7 +38,7 @@ def test_instructions_lead_with_what_survives_a_cut():
         for must in (
             "surfsky_scrape",
             "surfsky_act",
-            "bill per minute",
+            "bill in 30-second steps",
             "surfsky_session_stop",
         ):
             assert must in lead, must

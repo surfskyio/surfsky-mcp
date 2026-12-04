@@ -209,7 +209,7 @@ async def test_session_start_returns_handle_and_urls(client, fakes):
     assert data["live_url"].startswith("https://api.test/screencast?ws=")
     assert "screencast" not in data
     assert data["devtools"] == "https://api.test/S1/inspector"
-    assert "bills per minute" in data["note"]
+    assert "bills in 30-second steps" in data["note"]
     started = fakes.client.profiles.started[0]
     assert started["proxy"].country == "us" and started["fingerprint"].os == "android"
     assert fakes.browsers[0].kwargs["block_resources"] == {"image"}

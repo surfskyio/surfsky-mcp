@@ -27,7 +27,8 @@ logging.getLogger("sse_starlette.sse").setLevel(logging.INFO)
 INSTRUCTIONS_TEMPLATE = """\
 To read a page use surfsky_scrape: one call, no session. To click, fill a form, scroll or
 log in use surfsky_navigate, surfsky_snapshot and surfsky_act in a session. Sessions
-bill per minute until surfsky_session_stop or the idle timeout: stop what you start.
+bill in 30-second steps until surfsky_session_stop or the idle timeout: stop what you
+start.
 
 Surfsky is an antidetect cloud browser with residential proxies and human-like input.
 {sessions} Use only a profile_uuid the user gave you: a profile carries real logins.

@@ -123,13 +123,15 @@ The first failing step stops the run; the error names it and carries the page
 state.
 
 `surfsky_scrape` goes through the Scraping API, which serves the page from a
-pre-started browser. With `profile_uuid`, `proxy`, `country`, `region`, `city`
-or `os` it starts a browser of its own for the call and stops it after.
+browser started for the request or shared with your other scrapes. With
+`profile_uuid`, `proxy`, `country`, `region`, `city` or `os` it starts a browser
+of its own for the call and stops it after.
 
 ## Sessions
 
-A session bills per minute until `surfsky_session_stop` or its idle timeout: 300
-seconds without a tool call by default, `idle_timeout` on start sets 1 to 3600.
+A session bills in 30-second steps until `surfsky_session_stop` or its idle
+timeout: 300 seconds without a tool call by default, `idle_timeout` on start sets
+1 to 3600.
 Each one counts against the plan's parallel browsers. The server stops its
 sessions on shutdown.
 

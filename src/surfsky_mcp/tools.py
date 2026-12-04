@@ -409,10 +409,10 @@ async def surfsky_session_start(
     before any browser tool. A local server needs it only for a saved profile, a proxy
     location, a fingerprint OS, a second browser in parallel, or a session of your own
     when other agents share the server; otherwise the browser tools share a default
-    session. The session bills per minute until surfsky_session_stop or idle_timeout
-    seconds without a tool call: stop it when the task is done. It opens on about:blank;
-    call surfsky_navigate next. The result's live_url lets the user watch the browser
-    and act in it: give it only to the user.
+    session. The session bills in 30-second steps until surfsky_session_stop or
+    idle_timeout seconds without a tool call: stop it when the task is done. It opens on
+    about:blank; call surfsky_navigate next. The result's live_url lets the user watch
+    the browser and act in it: give it only to the user.
     """
     if profile_uuid and (os or os_version or arch):
         raise UsageError(
@@ -439,7 +439,7 @@ async def surfsky_session_start(
             "idle_timeout": live.idle_timeout,
             "live_url": urls.pop("screencast", None),
             **urls,
-            "note": f"bills per minute until surfsky_session_stop or {live.idle_timeout} s without a tool call",
+            "note": f"bills in 30-second steps until surfsky_session_stop or {live.idle_timeout} s without a tool call",
         }
     )
 
@@ -1367,14 +1367,14 @@ async def surfsky_scrape(
 ) -> CallToolResult:
     """Fetch one URL and return it as markdown (default), cleaned html or links, with the
     final url, HTTP status and title. Use it whenever you
-    only need to read a page: the Scraping API serves it from a pre-started browser
-    behind a residential proxy and passes challenge pages and captchas, with no session
-    to stop. profile_uuid, proxy, country, region, city or os start a
-    throwaway browser for this call instead: slower, so pass them only when needed. For a
-    page that needs clicks, a form or an interactive login, use surfsky_navigate and
-    surfsky_act. A 200 with a short page may be a challenge page: read the content
-    before trusting it. Text longer than max_chars is cut with a marker. Each call is
-    billed.
+    only need to read a page: the Scraping API serves it from a browser started for the
+    request or shared with your other scrapes, picks the proxy, passes challenge pages and
+    captchas, and leaves no session to stop. profile_uuid, proxy, country, region, city
+    or os start a throwaway browser for this call instead: slower, so pass them only
+    when needed. For a page that needs clicks, a form or an interactive login, use
+    surfsky_navigate and surfsky_act. A 200 with a short page may be a challenge page:
+    read the content before trusting it. Text longer than max_chars is cut with a
+    marker. Each call is billed.
     """
     if profile_uuid and os:
         raise UsageError("a profile owns its fingerprint: drop os, or drop profile_uuid")
