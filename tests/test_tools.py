@@ -163,7 +163,7 @@ async def test_status_reports_account_and_owned_sessions(client, fakes, monkeypa
             "parallel_browsers": 5,
             "running": 1,
             "available": 4,
-            "premium_proxy": "n/a (404)",
+            "residential_proxy": "n/a (404)",
         }
 
     monkeypatch.setattr(tools, "cloud_status", cloud)
@@ -171,7 +171,7 @@ async def test_status_reports_account_and_owned_sessions(client, fakes, monkeypa
     result = await client.call_tool("surfsky_status", {})
     data = result.structured_content
     assert data["token_source"] == "env" and data["base_url"] == "https://api.test"
-    assert data["plan"] == "pro" and data["premium_proxy"] == "n/a (404)"
+    assert data["plan"] == "pro" and data["residential_proxy"] == "n/a (404)"
     assert (
         data["sessions"][0]["session_id"] == "S1"
         and data["sessions"][0]["default"] is False
@@ -197,7 +197,7 @@ async def test_session_start_returns_handle_and_urls(client, fakes):
     result = await client.call_tool(
         "surfsky_session_start",
         {
-            "proxy": "premium",
+            "proxy": "residential",
             "country": "us",
             "os": "android",
             "block_resources": ["image"],
@@ -1141,7 +1141,7 @@ async def test_scrape_uses_a_throwaway_browser(client, fakes):
         {
             "url": "example.com",
             "formats": ["markdown", "links", "screenshot"],
-            "proxy": "premium",
+            "proxy": "residential",
             "country": "de",
             "os": "mac",
             "wait_for": "#ready",

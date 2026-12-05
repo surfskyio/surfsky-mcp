@@ -92,8 +92,8 @@ ProfileUuid = Annotated[
 Proxy = Annotated[
     str | None,
     Field(
-        description="Omit for the account default. 'premium': residential pool; 'mobile': mobile pool; "
-        "'shared': free pool, tests only; or your own proxy URL (user:pass@host:port), then without "
+        description="Omit for the account default. 'residential' or 'mobile': premium pools; "
+        "'datacenter': free pool, tests only; or your own proxy URL (user:pass@host:port), then without "
         "country, region and city."
     ),
 ]
@@ -264,11 +264,10 @@ def session_options(
 ) -> dict[str, Any]:
     """Session identity options in the CLI's names: `os_`, comma-separated `block`."""
     opts = {
-        "proxy": "premium" if proxy == "mobile" else proxy,
+        "proxy": proxy,
         "country": country,
         "region": region,
         "city": city,
-        "proxy_type": "mobile" if proxy == "mobile" else None,
         "os_": os,
         "os_version": os_version,
         "arch": arch,

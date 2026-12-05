@@ -1,5 +1,5 @@
 import pytest
-from surfsky import Fingerprint, PremiumProxy
+from surfsky import Fingerprint, Proxy
 from surfsky_cli import session as cli
 from surfsky_cli.out import StaleRef
 
@@ -13,9 +13,9 @@ def test_session_options_speak_the_cli_option_names():
     kwargs = session_options(
         "mobile", "us", None, None, "android", "13", "arm", ["image", "font"]
     )
-    assert kwargs["proxy"] == PremiumProxy(country="us", type="mobile")
-    residential = session_options("premium", "us", None, None, None, None, None, None)
-    assert residential["proxy"] == PremiumProxy(country="us")
+    assert kwargs["proxy"] == Proxy(type="mobile", country="us")
+    residential = session_options("residential", "us", None, None, None, None, None, None)
+    assert residential["proxy"] == Proxy(type="residential", country="us")
     assert kwargs["fingerprint"] == Fingerprint(
         os="android", os_version="13", os_arch="arm"
     )
