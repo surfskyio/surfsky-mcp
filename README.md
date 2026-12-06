@@ -123,9 +123,9 @@ The first failing step stops the run; the error names it and carries the page
 state.
 
 `surfsky_scrape` goes through the Scraping API, which serves the page from a
-browser started for the request or shared with your other scrapes. With
-`profile_uuid`, `proxy`, `country`, `region`, `city` or `os` it starts a browser
-of its own for the call and stops it after.
+browser started for the request or shared with your other scrapes; a proxy
+kind, `country`, `region` or `city` set its proxy. With `profile_uuid`, `os` or
+a proxy URL it starts a browser of its own for the call and stops it after.
 
 ## Sessions
 

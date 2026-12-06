@@ -1368,12 +1368,12 @@ async def surfsky_scrape(
     final url, HTTP status and title. Use it whenever you
     only need to read a page: the Scraping API serves it from a browser started for the
     request or shared with your other scrapes, picks the proxy, passes challenge pages and
-    captchas, and leaves no session to stop. profile_uuid, proxy, country, region, city
-    or os start a throwaway browser for this call instead: slower, so pass them only
-    when needed. For a page that needs clicks, a form or an interactive login, use
-    surfsky_navigate and surfsky_act. A 200 with a short page may be a challenge page:
-    read the content before trusting it. Text longer than max_chars is cut with a
-    marker. Each call is billed.
+    captchas, and leaves no session to stop. A proxy kind, country, region or city set
+    that proxy. profile_uuid, os or a proxy URL start a throwaway browser for this call
+    instead: slower, so pass them only when needed. For a page that needs clicks, a
+    form or an interactive login, use surfsky_navigate and surfsky_act. A 200 with a
+    short page may be a challenge page: read the content before trusting it. Text
+    longer than max_chars is cut with a marker. Each call is billed.
     """
     if profile_uuid and os:
         raise UsageError("a profile owns its fingerprint: drop os, or drop profile_uuid")
@@ -1383,7 +1383,13 @@ async def surfsky_scrape(
     )
     client = get_registry(ctx).client()
     text_formats = [name for name in wanted if name != "screenshot"]
-    if not (profile_uuid or options.keys() - {"block_resources"}):
+    api_proxy = options.get("proxy")
+    own_browser = (
+        profile_uuid
+        or isinstance(api_proxy, str)
+        or options.keys() - {"block_resources", "proxy"}
+    )
+    if not own_browser:
         scraped = await client.scrape(
             with_scheme(url),
             formats=cast(Any, wanted),
@@ -1395,6 +1401,7 @@ async def surfsky_scrape(
             wait_for=wait_for,
             timeout=int(timeout * 1000),
             block_resources=block_resources,
+            proxy=api_proxy,
         )
         built: dict[str, Any] = {
             "url": scraped.final_url or scraped.url,

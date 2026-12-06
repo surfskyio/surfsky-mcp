@@ -1199,6 +1199,27 @@ async def test_scrape_goes_to_the_scraping_api_by_default(client, fakes):
     assert result.content[1].mime_type == "image/jpeg"
 
 
+async def test_scrape_with_a_proxy_kind_or_location_stays_on_the_scraping_api(
+    client, fakes
+):
+    await client.call_tool(
+        "surfsky_scrape", {"url": "e.test", "proxy": "residential", "country": "de"}
+    )
+    await client.call_tool("surfsky_scrape", {"url": "e.test", "country": "us"})
+    sent = [options["proxy"] for _, options in fakes.client.scrapes]
+    assert fakes.client.browsers == []
+    assert (sent[0].type, sent[0].country) == ("residential", "de")
+    assert (sent[1].type, sent[1].country) == (None, "us")
+
+
+async def test_scrape_with_a_proxy_url_uses_a_throwaway_browser(client, fakes):
+    await client.call_tool(
+        "surfsky_scrape", {"url": "e.test", "proxy": "socks5://u:p@h:1"}
+    )
+    assert fakes.client.scrapes == []
+    assert fakes.client.browsers[0].kwargs["proxy"] == "socks5://u:p@h:1"
+
+
 async def test_scrape_defaults_and_truncation(client, fakes):
     result = await client.call_tool(
         "surfsky_scrape", {"url": "https://e.test/", "max_chars": 5}
