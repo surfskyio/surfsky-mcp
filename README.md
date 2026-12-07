@@ -113,7 +113,7 @@ Claude Desktop:
 | `surfsky_screenshot`    | Viewport as JPEG; full page or one element as PNG                   |
 | `surfsky_evaluate`      | Run JavaScript, in an isolated world unless `main_world` is set     |
 | `surfsky_tab`           | List, open, switch or close tabs                                    |
-| `surfsky_status`        | Credentials, plan limits, proxy quota, sessions this server owns    |
+| `surfsky_status`        | Credentials, plan limits, proxy traffic, sessions this server owns  |
 
 Targets are a CSS selector, `@N` from a snapshot of the same tab and URL, or
 `text=words`. No XPath. Iframe and shadow-root contents are not in the snapshot.

@@ -92,8 +92,8 @@ ProfileUuid = Annotated[
 Proxy = Annotated[
     str | None,
     Field(
-        description="Omit for the account default. 'residential' or 'mobile': premium pools; "
-        "'datacenter': free pool, tests only; or your own proxy URL (user:pass@host:port), then without "
+        description="Omit for the account default. 'residential' or 'mobile': billed by traffic; "
+        "'datacenter': free, tests only; or your own proxy URL (user:pass@host:port), then without "
         "country, region and city."
     ),
 ]
@@ -345,7 +345,7 @@ async def page_state(
 
 @tool("Account status", READ_ONLY)
 async def surfsky_status(ctx: Context) -> CallToolResult:
-    """Check the Surfsky account this server uses: credentials, plan limits, proxy quota, and
+    """Check the Surfsky account this server uses: credentials, plan limits, proxy traffic, and
     the sessions this server owns (id, seconds idle, idle timeout). Starts no browser. Use
     it when a tool returns an auth, quota or plan_full error, or before starting parallel
     sessions to see how many the plan allows.
