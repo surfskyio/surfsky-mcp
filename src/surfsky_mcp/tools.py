@@ -23,8 +23,8 @@ from surfsky_cli import session as cli
 from surfsky_cli.commands.scrape import build, with_scheme
 from surfsky_cli.commands.status import cloud_status
 from surfsky_cli.config import Settings
-from surfsky_cli.out import NotFound, StaleRef, render
-from surfsky_cli.snapshot import wait_for_load
+from surfsky_cli.out import NotFound, render
+from surfsky_cli.snapshot import wait_for_load, watch
 
 from . import __version__
 from .output import (
@@ -42,7 +42,6 @@ EVALUATE_MAX_CHARS = 30_000
 MAX_STEPS = 20
 STEPS_TIMEOUT = 45.0
 TEXT_WAIT = 3.0
-REF_CHECK_LIMIT = 10_000
 ELEMENT_TIMEOUT = 10.0
 MAX_ELEMENT_TIMEOUT = 30.0
 NAV_TIMEOUT = 30.0
@@ -324,13 +323,12 @@ async def page_state(
     live: BrowserSession, **extra: Any
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """The header (observed) and page (page-controlled) halves of a session result."""
-    header: dict[str, Any] = {
-        "session_id": live.id,
-        "url": await live.page.url(),
-        **extra,
-    }
+    info = (
+        await live.page.send("Target.getTargetInfo", {"targetId": live.page.target_id})
+    )["targetInfo"]
+    header: dict[str, Any] = {"session_id": live.id, "url": info["url"], **extra}
     # on one line: a break would start a forged row in a snapshot
-    page: dict[str, Any] = {"title": " ".join((await live.page.title()).split())}
+    page: dict[str, Any] = {"title": " ".join(info["title"].split())}
     if live.note:
         header["note"], live.note = live.note, None
     if live.dialogs:
@@ -525,7 +523,7 @@ def save_refs(
 
 def snapshot_digest(url: str, data: dict[str, Any]) -> str:
     return hashlib.sha1(
-        json.dumps([url, data["items"]], sort_keys=True).encode()
+        json.dumps([url, data["total"], data["items"]], sort_keys=True).encode()
     ).hexdigest()
 
 
@@ -577,11 +575,11 @@ async def action_result(
     **extra: Any,
 ) -> CallToolResult:
     """Settle, then report where the page is; with a snapshot, refresh refs and `changed`."""
-    data = (
-        await snapshot.after_action(live.page, limit=ACTION_LIMIT)
-        if want_snapshot
-        else None
-    )
+    data = None
+    if want_snapshot:
+        data = await snapshot.after_action(live.page, limit=ACTION_LIMIT)
+    elif action:
+        await wait_for_load(live.page)
     if data and (note := data.pop("note", None)):
         live.note = f"{live.note}; {note}" if live.note else note
     header, page = await page_state(live, **extra)
@@ -882,21 +880,9 @@ async def resolve_target(
                         return await cli.resolve_target(live, target)
                     except NotFound:
                         await anyio.sleep(0.3)
-        css = await cli.resolve_target(live, target)
+        return await cli.resolve_target(live, target)
     except ValueError as exc:
         raise UsageError(str(exc)) from exc
-    if target.startswith("@"):
-        # the selector still matches one element: make sure it is the one the agent saw
-        seen = (live.state.get("ref_names") or {}).get(target[1:])
-        fresh = await snapshot.take(live.page, limit=REF_CHECK_LIMIT)
-        now = [
-            [item["role"], item.get("name", "")]
-            for item in fresh["items"]
-            if item["selector"] == css
-        ]
-        if now != [seen]:
-            raise StaleRef(f"{target} changed since the snapshot")
-    return css
 
 
 # The element typing goes to, kept in the isolated world for the check after it. One
@@ -1165,6 +1151,7 @@ async def surfsky_act(
             require(getattr(step, name), step.action, name)
     async with acquire(ctx, session_id) as live:
         before = await live.page.url()
+        watch(live.page)
         deadline = anyio.current_time() + STEPS_TIMEOUT
         for index, step in enumerate(todo):
             try:

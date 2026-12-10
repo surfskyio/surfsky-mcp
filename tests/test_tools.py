@@ -647,6 +647,18 @@ async def test_act_click_by_ref_reports_change(client, fakes):
     assert '[@1] link "x"' in text  # refreshed
 
 
+async def test_act_without_a_snapshot_waits_for_the_page_its_click_opens(client, fakes):
+    await client.call_tool("surfsky_navigate", {"url": "https://e.test/"})
+    browser = fakes.browsers[0]
+    browser.after_click_url = "https://e.test/next"
+    browser.commit_delay = 0.5
+    result = await client.call_tool(
+        "surfsky_act", {"action": "click", "target": "a.first", "snapshot": False}
+    )
+    assert result.structured_content["url"] == "https://e.test/next"
+    assert result.structured_content["navigated"] is True
+
+
 async def test_act_nothing_changed_hint(client, fakes):
     await client.call_tool("surfsky_navigate", {"url": "https://e.test/"})
     result = await client.call_tool("surfsky_act", {"action": "click", "target": "#same"})

@@ -46,7 +46,7 @@ async def test_live_round_trip():
                     "session_id": session_id,
                 },
             )
-            assert acted.structured_content["navigated"] is True
+            assert "navigated: true" in acted.content[0].text
             read = await client.call_tool(
                 "surfsky_read", {"session_id": session_id, "format": "text"}
             )

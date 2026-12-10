@@ -1,3 +1,4 @@
+import asyncio
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
 
@@ -48,6 +49,18 @@ class Recorder:
         return [call for call in self.calls if call[0] == name]
 
 
+class FakeCDP:
+    def __init__(self):
+        self.handlers = {}
+
+    def on(self, event, handler):
+        self.handlers[event] = handler
+
+    def emit(self, event, params):
+        if handler := self.handlers.get(event):
+            handler(params, None)
+
+
 class FakeKeyboard(Recorder):
     def __init__(self, page):
         super().__init__()
@@ -69,6 +82,8 @@ class FakePage(Recorder):
         self.evaluate_result = "ok"
         self.counts = {}
         self.after_click_url = None
+        self.commit_delay = None
+        self.cdp = FakeCDP()
         self.keyboard = FakeKeyboard(self)
         self.mouse = Recorder()
         self.fill_gate = None
@@ -103,8 +118,17 @@ class FakePage(Recorder):
 
     async def click(self, selector, **kwargs):
         self.calls.append(("click", (selector,), kwargs))
-        if self.after_click_url:
+        if self.after_click_url and self.commit_delay is None:
             self._url = self.after_click_url
+        elif self.after_click_url:
+            self.cdp.emit("Page.frameStartedLoading", {"frameId": self.target_id})
+            asyncio.get_running_loop().call_later(self.commit_delay, self.commit)
+
+    def commit(self):
+        self._url = self.after_click_url
+        frame = {"id": self.target_id, "url": self._url}
+        self.cdp.emit("Page.frameNavigated", {"frame": frame})
+        self.cdp.emit("Page.frameStoppedLoading", {"frameId": self.target_id})
 
     def typed(self, text, replace=False):
         if self.field is None or self.field["value"] is None:
@@ -170,6 +194,8 @@ class FakePage(Recorder):
         self.calls.append(("send", (method, params), {}))
         if method == "Page.getLayoutMetrics":
             return {"cssVisualViewport": {"clientHeight": 1000}}
+        if method == "Target.getTargetInfo":
+            return {"targetInfo": {"url": await self.url(), "title": await self.title()}}
         return {}
 
     async def pass_challenge(self, *, timeout=None, solve=True):
@@ -190,7 +216,6 @@ class FakeBrowser(FakePage):
         self.pages = [self]
         self.connected = False
         self.on_dialog = None
-        self.cdp = Recorder()
         self.connect_error = None
         self.connect_gate = None
 
@@ -206,6 +231,7 @@ class FakeBrowser(FakePage):
 
     async def new_page(self):
         page = FakePage(target_id=f"T{len(self.pages) + 1}")
+        page.cdp = self.cdp
         self.pages.append(page)
         return page
 
