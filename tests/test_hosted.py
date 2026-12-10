@@ -276,7 +276,7 @@ async def test_nothing_is_written_to_disk_and_tokens_stay_out_of_logs(
     assert "tok-de" not in caplog.text and digest in caplog.text
     # the live view URL controls the browser; the test's own MCP client logs what it reads
     server_side = [r for r in caplog.records if not r.name.startswith("mcp.client")]
-    assert {r.name for r in server_side if "screencast" in r.getMessage()} == set()
+    assert {r.name for r in server_side if "inspector.html" in r.getMessage()} == set()
 
 
 async def test_hosted_instructions_say_to_start_a_session_first(hosted):

@@ -63,7 +63,6 @@ class FakePage(Recorder):
         super().__init__()
         self.target_id = target_id
         self.closed = False
-        self.status = 200
         self._url = url
         self._title = title
         self.walk = dict(WALK)
@@ -78,6 +77,9 @@ class FakePage(Recorder):
         self.focus_misses = 0
         self.challenge = ChallengeResult(status="none")
         self.check_error = None
+
+    async def status(self):
+        return 200
 
     async def url(self):
         return self._url
@@ -232,6 +234,11 @@ class FakeProfiles:
             inspector=Inspector.model_validate(
                 {
                     "list": f"https://api.test/{uuid}/inspector",
+                    "pages": [
+                        {
+                            "devtools_url": f"https://api.test/proxy/{uuid}/devtools/inspector.html?wss=x"
+                        }
+                    ],
                     "screencast": f"wss://api.test/sc/{uuid}?t=x",
                 }
             ),

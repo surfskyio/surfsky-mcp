@@ -410,8 +410,9 @@ async def surfsky_session_start(
     when other agents share the server; otherwise the browser tools share a default
     session. The session bills in 30-second steps until surfsky_session_stop or
     idle_timeout seconds without a tool call: stop it when the task is done. It opens on
-    about:blank; call surfsky_navigate next. The result's live_url lets the user watch
-    the browser and act in it: give it only to the user.
+    about:blank; call surfsky_navigate next. The result's live_url opens the first tab in
+    Chrome DevTools, where the user can watch the browser and act in it: give it only to
+    the user.
     """
     if profile_uuid and (os or os_version or arch):
         raise UsageError(
@@ -430,13 +431,15 @@ async def surfsky_session_start(
         dialogs=dialogs,
         **options,
     )
-    urls = cli.urls(live.session)  # built from the start reply, no further API call
+    urls = cli.urls(live.session)
+    urls.pop("screencast", None)
+    pages = (live.session.get("inspector") or {}).get("pages") or [{}]
     return result(
         {
             "session_id": live.id,
             "profile_uuid": profile_uuid,
             "idle_timeout": live.idle_timeout,
-            "live_url": urls.pop("screencast", None),
+            "live_url": pages[0].get("devtools_url"),
             **urls,
             "note": f"bills in 30-second steps until surfsky_session_stop or {live.idle_timeout} s without a tool call",
         }
@@ -584,7 +587,7 @@ async def action_result(
     header, page = await page_state(live, **extra)
     header["navigated"] = header["url"] != before
     if status:
-        header["status"] = live.page.status
+        header["status"] = await live.page.status()
     if data is not None:
         save_refs(live, header["url"], data)
         new = snapshot_digest(header["url"], data)
@@ -1427,7 +1430,7 @@ async def surfsky_scrape(
                 await browser.wait_for_selector(wait_for, timeout=timeout)
             data: dict[str, Any] = {
                 "url": await browser.url(),
-                "status": browser.status,
+                "status": await browser.status(),
                 "title": await browser.title(),
                 "raw_html": await browser.content(),
             }

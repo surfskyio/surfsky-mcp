@@ -206,7 +206,9 @@ async def test_session_start_returns_handle_and_urls(client, fakes):
     )
     data = result.structured_content
     assert data["session_id"] == "S1" and data["idle_timeout"] == 120
-    assert data["live_url"].startswith("https://api.test/screencast?ws=")
+    assert data["live_url"].startswith(
+        "https://api.test/proxy/S1/devtools/inspector.html"
+    )
     assert "screencast" not in data
     assert data["devtools"] == "https://api.test/S1/inspector"
     assert "bills in 30-second steps" in data["note"]

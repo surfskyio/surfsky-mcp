@@ -145,7 +145,8 @@ connection between calls gets the account's only running session and must pass
 `session_id` when several run.
 
 `surfsky_session_start` returns a `live_url` to watch the browser and take over
-for a login, a 2FA code or a captcha. Anyone with the URL controls the browser.
+for a login, a 2FA code or a captcha. It opens the first tab in Chrome DevTools;
+`devtools` lists every tab. Anyone with the URL controls the browser.
 
 A `profile_uuid` loads a saved profile; its cookies and logins are saved back on
 a normal stop. It cannot be combined with `os`, `os_version` or `arch`.
