@@ -2,7 +2,7 @@ import anyio
 import pytest
 from mcp.types import ImageContent
 from surfsky import BrowserTimeoutError, ConfigurationError
-from surfsky.types import ScrapeChallenge
+from surfsky.types import ScrapeChallenge, ScrapeResultProxy
 
 from tests.conftest import WALK, FakePage, error_of, header_of, text_of
 
@@ -217,6 +217,58 @@ async def test_session_start_returns_handle_and_urls(client, fakes):
     assert fakes.browsers[0].kwargs["block_resources"] == {"image"}
 
 
+async def test_session_start_with_url_keeps_the_browser_that_reached_the_page(
+    client, fakes
+):
+    result = await client.call_tool(
+        "surfsky_session_start",
+        {"url": "e.test/shop", "country": "us", "idle_timeout": 120},
+    )
+    data = result.structured_content
+    assert (data["session_id"], data["url"], data["status"]) == (
+        "S1",
+        "https://e.test/shop",
+        200,
+    )
+    assert data["page"] == {"title": "Hi"}
+    assert data["note"].startswith("the page is open: call surfsky_snapshot; bills")
+    assert "untrusted-page-content" in text_of(result)
+    [(url, sent)] = fakes.client.scrapes
+    assert url == "https://e.test/shop" and sent["keep_browser"] is True
+    assert sent["proxy"].country == "us"
+    assert sent["inactive_kill_timeout"] == 120
+    assert sent["block_resources"] == []
+    assert fakes.browsers[0].session.internal_uuid == "S1"
+    snapshot = await client.call_tool("surfsky_snapshot", {"session_id": "S1"})
+    assert not snapshot.is_error
+
+
+async def test_session_start_with_url_starts_no_session_when_the_page_is_not_reached(
+    client, fakes
+):
+    fakes.client.status = 403
+    fakes.client.challenge = ScrapeChallenge(kind="block_page", solved=False, cost="0")
+    error = error_of(
+        await client.call_tool("surfsky_session_start", {"url": "https://e.test/"})
+    )
+    assert "HTTP 403, block_page; no session" in error["message"]
+    assert fakes.browsers == [] and fakes.client.profiles.active == []
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [{"profile_uuid": "P1"}, {"os": "mac"}, {"proxy": "socks5://u:p@h:1"}],
+)
+async def test_session_start_rejects_url_with_what_the_scraping_api_does_not_take(
+    client, fakes, extra
+):
+    error = error_of(
+        await client.call_tool("surfsky_session_start", {"url": "e.test", **extra})
+    )
+    assert error["code"] == "usage" and "url" in error["message"]
+    assert fakes.client.scrapes == []
+
+
 async def test_session_start_rejects_fingerprint_with_profile(client, fakes):
     error = error_of(
         await client.call_tool(
@@ -342,6 +394,66 @@ async def test_navigate_history_and_validation(client, fakes):
     assert neither["code"] == "usage"
 
 
+async def test_session_solves_free_captchas_and_reports_them(client, fakes):
+    await client.call_tool("surfsky_navigate", {"url": "https://e.test/"})
+    browser = fakes.browsers[0]
+    armed = ("Captcha.autoSolve", {"types": ["turnstile", "perimeterx", "datadome"]})
+    assert browser.called("send")[0][1] == armed
+    for _ in range(2):
+        browser.cdp.emit(
+            "Captcha.solveCompleted", {"status": "success", "type": "turnstile"}
+        )
+    browser.cdp.emit("Captcha.solveFailed", {"status": "failed", "type": "perimeterx"})
+    waited = await client.call_tool("surfsky_wait", {"seconds": 0.01})
+    assert waited.structured_content["note"] == (
+        "page_captcha met, solved (turnstile); page_captcha met, not solved (perimeterx)"
+    )
+    again = await client.call_tool("surfsky_wait", {"seconds": 0.01})
+    assert "note" not in again.structured_content
+    await client.call_tool("surfsky_tab", {"action": "new"})
+    assert browser.pages[1].called("send")[0][1] == armed
+    browser.pages[1].calls.clear()
+    await client.call_tool("surfsky_tab", {"action": "switch", "tab": "1"})
+    assert browser.pages[1].called("send")[0][1] == armed
+
+
+async def test_navigate_and_act_return_the_page_behind_a_captcha(
+    client, fakes, monkeypatch
+):
+    from surfsky_mcp import tools
+
+    await client.call_tool("surfsky_navigate", {"url": "https://e.test/"})
+    browser = fakes.browsers[0]
+    browser.captcha, browser.solve_seconds = "perimeterx", 0.5
+    browser.calls.clear()
+    blocked = {"url": "https://e.test/blocked", "snapshot": False}
+    solved = await client.call_tool("surfsky_navigate", blocked)
+    assert solved.structured_content["note"] == "page_captcha met, solved (perimeterx)"
+    asked = [call[1][1]["type"] for call in browser.called("send")[:2]]
+    assert asked == ["turnstile", "perimeterx"]
+
+    browser.calls.clear()
+    plain = {"action": "press", "key": "Tab", "snapshot": False}
+    await client.call_tool("surfsky_act", plain)
+    assert "Captcha.solve" not in [call[1][0] for call in browser.called("send")]
+    browser.cdp.emit("Captcha.solveStarted", {"type": "perimeterx"})
+    acted = await client.call_tool("surfsky_act", plain)
+    assert acted.structured_content["note"] == "page_captcha met, solved (perimeterx)"
+
+    monkeypatch.setattr(tools, "NAVIGATE_BUDGET", tools.REPLY_MARGIN + 0.2)
+    late = await client.call_tool("surfsky_navigate", blocked)
+    assert late.structured_content["note"].endswith(
+        "a captcha is still being solved: call surfsky_wait"
+    )
+
+
+async def test_navigate_does_not_wait_for_load_after_its_own_wait(client, fakes):
+    await client.call_tool(
+        "surfsky_navigate", {"url": "https://e.test/", "wait_until": "domcontentloaded"}
+    )
+    assert not fakes.browsers[0].called("wait_for_load_state")
+
+
 async def test_navigate_reports_the_challenge_outcome(client, fakes, monkeypatch):
     from surfsky import CDPError
     from surfsky.types import ChallengeResult
@@ -368,15 +480,16 @@ async def test_navigate_reports_the_challenge_outcome(client, fakes, monkeypatch
     )
     for code in ("timeout", "no_solver", "solve_failed"):
         assert await reload(status="not_solved", reason=code) == (
-            f"challenge_page met, not solved ({code}); surfsky_scrape may get this page"
+            f"challenge_page met, not solved ({code}); "
+            "surfsky_session_start with url, or surfsky_scrape, may get this page"
         )
     assert await reload(status="not_solved", reason="solve_failed", cost_usd=0.002) == (
         "challenge_page met, not solved (solve_failed, billed $0.002); "
-        "surfsky_scrape may get this page"
+        "surfsky_session_start with url, or surfsky_scrape, may get this page"
     )
     blocked = (
-        "; start a new session with another fingerprint OS or proxy location, "
-        "or use surfsky_scrape"
+        "; this exit is refused: stop the session and call surfsky_session_start "
+        "with url of this page, or use surfsky_scrape"
     )
     assert await reload(status="blocked", antibot="akamai") == f"block_page met{blocked}"
     assert await reload(status="blocked", cost_usd=0.002) == (
@@ -1192,6 +1305,7 @@ async def test_scrape_goes_to_the_scraping_api_by_default(client, fakes):
     fakes.client.challenge = ScrapeChallenge(
         kind="challenge_page", solved=True, cost="0.001"
     )
+    fakes.client.proxy = ScrapeResultProxy(type="residential", country="US")
     result = await client.call_tool(
         "surfsky_scrape",
         {
@@ -1209,6 +1323,7 @@ async def test_scrape_goes_to_the_scraping_api_by_default(client, fakes):
     assert sent["block_resources"] == ["font"] and sent["wait_until"] == "load"
     assert sent["screenshot_options"].format == "jpeg"
     assert data["status"] == 200 and data["note"] == "challenge_page met, solved"
+    assert data["proxy"] == "residential US"
     assert data["page"]["links"] == "https://e.test/x" and "# Hi" in text_of(result)
     assert result.content[1].mime_type == "image/jpeg"
 

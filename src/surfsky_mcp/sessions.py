@@ -15,6 +15,7 @@ from surfsky import (
     Browser,
     ForbiddenError,
     Session,
+    SurfskyError,
 )
 from surfsky_cli import config
 from surfsky_cli import session as cli
@@ -28,6 +29,14 @@ REAP_INTERVAL = 30.0
 VERIFIED_TTL = 300.0
 REFUSED_TTL = 60.0
 MAX_VERIFIED = 10_000
+FREE_CAPTCHAS = ["turnstile", "perimeterx", "datadome"]
+
+
+async def auto_solve(page: Any) -> None:
+    try:
+        await page.send("Captcha.autoSolve", {"types": FREE_CAPTCHAS})
+    except SurfskyError as exc:
+        logger.warning(f"captchas are not solved on this page: {exc}")
 
 
 @dataclass
@@ -41,6 +50,7 @@ class BrowserSession(Attached):
     snapshot_hash: str | None = None
     stop_failed: bool = False
     note: str | None = None
+    solving: int = 0
 
     @property
     def id(self) -> str:
@@ -126,6 +136,23 @@ class SessionRegistry:
             record.get("dialogs") or "dismiss", live.dialogs
         )
         await browser.connect()
+        live.solving = 0
+
+        def started(event: dict[str, Any], _: str | None) -> None:
+            live.solving += 1
+
+        def report(event: dict[str, Any], _: str | None) -> None:
+            live.solving = max(0, live.solving - 1)
+            outcome = "solved" if event.get("status") == "success" else "not solved"
+            kind = f" ({event['type']})" if event.get("type") else ""
+            note = f"page_captcha met, {outcome}{kind}"
+            if note not in (live.note or ""):
+                live.note = f"{live.note}; {note}" if live.note else note
+
+        browser.cdp.on("Captcha.solveStarted", started)
+        browser.cdp.on("Captcha.solveCompleted", report)
+        browser.cdp.on("Captcha.solveFailed", report)
+        await auto_solve(browser)
         live.browser = browser
         live.page = await cli.pick_tab(browser, live.state.get("target_id"))
 

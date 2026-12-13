@@ -3,7 +3,7 @@ from contextlib import asynccontextmanager
 from types import SimpleNamespace
 
 import pytest
-from surfsky import Browser, Inspector, NotFoundError, ServerError, Session
+from surfsky import Browser, CDPError, Inspector, NotFoundError, ServerError, Session
 from surfsky.browser.actions import Keyboard, Mouse
 from surfsky.types import ChallengeResult, ScrapeResult
 
@@ -82,6 +82,8 @@ class FakePage(Recorder):
         self.evaluate_result = "ok"
         self.counts = {}
         self.after_click_url = None
+        self.captcha = None
+        self.solve_seconds = 0
         self.commit_delay = None
         self.cdp = FakeCDP()
         self.keyboard = FakeKeyboard(self)
@@ -194,6 +196,11 @@ class FakePage(Recorder):
         self.calls.append(("send", (method, params), {}))
         if method == "Page.getLayoutMetrics":
             return {"cssVisualViewport": {"clientHeight": 1000}}
+        if method == "Captcha.solve":
+            if params["type"] != self.captcha:
+                raise CDPError("Captcha.solve: No captcha detected on the page")
+            await asyncio.sleep(self.solve_seconds)
+            return {"status": "success", "type": self.captcha}
         if method == "Target.getTargetInfo":
             return {"targetInfo": {"url": await self.url(), "title": await self.title()}}
         return {}
@@ -300,6 +307,8 @@ class FakeClient:
         self.browsers = []
         self.scrapes = []
         self.challenge = None
+        self.proxy = None
+        self.status = 200
 
     def with_options(self, **_):
         return self
@@ -315,16 +324,22 @@ class FakeClient:
 
     async def scrape(self, url, **kwargs):
         self.scrapes.append((url, kwargs))
-        formats = kwargs["formats"]
+        formats = kwargs.get("formats") or ()
+        session = None
+        if kwargs.get("keep_browser") and self.status < 400:
+            self.profiles.started.append(kwargs)
+            session = self.profiles._session(f"S{len(self.profiles.started)}")
         return ScrapeResult(
             url=url,
             final_url=url,
-            status=200,
+            status=self.status,
             title="Hi",
+            session=session,
             markdown="# Hi\n\nText [x](/x)" if "markdown" in formats else None,
             links=["https://e.test/x"] if "links" in formats else None,
             screenshot="/9j/" if "screenshot" in formats else None,
             challenge=self.challenge,
+            proxy=self.proxy,
         )
 
     @asynccontextmanager

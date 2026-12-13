@@ -124,8 +124,9 @@ state.
 
 `surfsky_scrape` goes through the Scraping API, which serves the page from a
 browser started for the request or shared with your other scrapes; a proxy
-kind, `country`, `region` or `city` set its proxy. With `profile_uuid`, `os` or
-a proxy URL it starts a browser of its own for the call and stops it after.
+kind, `country`, `region` or `city` set its proxy, and the result's `proxy` names
+the one that served the page. With `profile_uuid`, `os` or a proxy URL it starts
+a browser of its own for the call and stops it after.
 
 ## Sessions
 
@@ -144,6 +145,11 @@ client last started, and `session_id` picks another. A client that keeps no
 connection between calls gets the account's only running session and must pass
 `session_id` when several run.
 
+With a `url`, `surfsky_session_start` opens the session on that page: the Scraping
+API reaches it on a proxy the site accepts, passes challenge pages, and the browser
+that got there becomes the session. It does not combine with a profile, a
+fingerprint OS or a proxy URL.
+
 `surfsky_session_start` returns a `live_url` to watch the browser and take over
 for a login, a 2FA code or a captcha. It opens the first tab in Chrome DevTools;
 `devtools` lists every tab. Anyone with the URL controls the browser.
@@ -160,9 +166,8 @@ sessions, including ones this server did not start.
 different proxy exit, so a retry often gets through.
 
 `surfsky_navigate` gets the browser past a challenge page; captcha solves are
-billed where the account pays for solving. It never solves a captcha on an
-ordinary page. The result's `note` reports what happened, with `(billed $X)`
-when a solve was charged:
+billed where the account pays for solving. The result's `note` reports what
+happened, with `(billed $X)` when a solve was charged:
 
 - `challenge_page met, solved`
 - `challenge_page met, passed`: the page let the browser through without a solve
@@ -174,6 +179,16 @@ when a solve was charged:
 - `challenge_page not checked, no time left in this call`: the navigation used the call's time
 - `challenge_page check failed`: the page may be a challenge page, check its title
 - `challenge_page check did not answer in time`: a solve may have been billed
+
+A session solves Turnstile, PerimeterX and DataDome captchas inside a page as
+they show, in the first tab and in any tab `surfsky_tab` opens or switches to;
+these are the types solved without a charge. `surfsky_navigate` and `surfsky_act` wait for a
+solve that is under way, so the result is the page behind the captcha and its
+`note` says `page_captcha met, solved (turnstile)` or
+`page_captcha met, not solved (turnstile)`. A solve that outlasts the call leaves
+`a captcha is still being solved: call surfsky_wait`.
+Other captcha types on a page are not solved in a session; `surfsky_scrape`
+solves them.
 
 A 200 with a short page, or one asking to prove you are human, is still a
 challenge. If a site blocks every fresh browser, use a session with a saved

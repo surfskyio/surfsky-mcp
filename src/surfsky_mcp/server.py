@@ -45,7 +45,8 @@ in one surfsky_act call. All input goes through surfsky_act: clicking or setting
 from surfsky_evaluate fires synthetic events that bot detection flags. An HTTP 200 can
 still be a challenge page: check for the expected content before repeating a click or
 a submission. Stop before a payment or final confirmation unless the user asked for it.
-When a page needs the user to act (a login, 2FA, a captcha you cannot pass), give them
+A session solves Turnstile, PerimeterX and DataDome captchas: wait for note.
+When a page needs the user to act (a login, 2FA, an unsolved captcha), give them
 the live_url from surfsky_session_start and wait; never ask for credentials in chat.
 
 On stale_ref, snapshot again. On session_gone, start a new session; page state is lost.
@@ -54,13 +55,14 @@ On quota, plan_full, insufficient_balance or plan_limit, stop and tell the user 
 INSTRUCTIONS = INSTRUCTIONS_TEMPLATE.format(
     sessions="""\
 Without session_id the browser tools share one default session. Start your own with
-surfsky_session_start for a saved profile, a proxy location, a fingerprint OS, parallel
-browsers, or when other agents share this server (HTTP mode)."""
+surfsky_session_start for a blocking site (pass url), a saved profile, a proxy location,
+a fingerprint OS, parallel browsers or a shared server (HTTP mode)."""
 )
 HOSTED_INSTRUCTIONS = INSTRUCTIONS_TEMPLATE.format(
     sessions="""\
-Call surfsky_session_start first; it takes a saved profile, a proxy location or a
-fingerprint OS. Keep the session_id it returns and pass it on every browser tool call."""
+Call surfsky_session_start first, with url, the first page: it opens past blocks. Leave
+url out only for a saved profile or a fingerprint OS, then surfsky_navigate.
+Keep the session_id it returns and pass it on every browser tool call."""
 )
 
 

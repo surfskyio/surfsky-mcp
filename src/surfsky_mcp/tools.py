@@ -35,7 +35,14 @@ from .output import (
     result,
     truncate,
 )
-from .sessions import DEFAULT_IDLE_TIMEOUT, BrowserSession, Hosted, SessionRegistry
+from .sessions import (
+    DEFAULT_IDLE_TIMEOUT,
+    FREE_CAPTCHAS,
+    BrowserSession,
+    Hosted,
+    SessionRegistry,
+    auto_solve,
+)
 
 ACTION_LIMIT = 80
 EVALUATE_MAX_CHARS = 30_000
@@ -310,13 +317,36 @@ async def challenge_note(page: Any, deadline: float) -> str | None:
     details = ", ".join(filter(None, details))
     details = f" ({details})" if details else ""
     if outcome.status == "blocked":
-        return f"block_page met{details}; start a new session with another fingerprint OS or proxy location, or use surfsky_scrape"
+        return f"block_page met{details}; this exit is refused: stop the session and call surfsky_session_start with url of this page, or use surfsky_scrape"
     note = f"challenge_page met, {outcome.status.replace('_', ' ')}{details}"
     if outcome.status == "not_solved":
-        return f"{note}; surfsky_scrape may get this page"
+        return f"{note}; surfsky_session_start with url, or surfsky_scrape, may get this page"
     if outcome.reason == "load_timeout":
         note += "; the page may be partly loaded"
     return note
+
+
+async def solve_captcha(live: BrowserSession, until: float) -> None:
+    note = None
+    with anyio.move_on_after(until - anyio.current_time()) as scope:
+        for kind in FREE_CAPTCHAS:
+            try:
+                reply = await live.page.send("Captcha.solve", {"type": kind})
+            except SurfskyError as exc:
+                if "No captcha detected" in str(exc):
+                    continue
+                break
+            if reply.get("status") == "not_detected":
+                continue
+            outcome = "solved" if reply.get("status") == "success" else "not solved"
+            note = f"page_captcha met, {outcome} ({kind})"
+            await wait_for_load(live.page)
+            break
+    if scope.cancelled_caught:
+        note = "a captcha is still being solved: call surfsky_wait"
+    live.solving = 0
+    if note and note not in (live.note or ""):
+        live.note = f"{live.note}; {note}" if live.note else note
 
 
 async def page_state(
@@ -401,16 +431,22 @@ async def surfsky_session_start(
             "Answered dialogs are reported in the next result."
         ),
     ] = "dismiss",
+    url: Annotated[
+        str | None,
+        Field(
+            description="The first page: give it whenever you know it. It opens past blocks, "
+            "like surfsky_scrape."
+        ),
+    ] = None,
 ) -> CallToolResult:
     """Start a cloud browser session and return its session_id. The hosted server needs it
     before any browser tool. A local server needs it only for a saved profile, a proxy
-    location, a fingerprint OS, a second browser in parallel, or a session of your own
-    when other agents share the server; otherwise the browser tools share a default
-    session. The session bills in 30-second steps until surfsky_session_stop or
-    idle_timeout seconds without a tool call: stop it when the task is done. It opens on
-    about:blank; call surfsky_navigate next. The result's live_url opens the first tab in
-    Chrome DevTools, where the user can watch the browser and act in it: give it only to
-    the user.
+    location, a fingerprint OS, a parallel browser, or a session of your own when other
+    agents share the server; otherwise the browser tools share a default session. The
+    session bills in 30-second steps until surfsky_session_stop or idle_timeout seconds
+    without a tool call: stop it when the task is done. Without url it opens on
+    about:blank: surfsky_navigate next. The result's live_url opens the first tab in
+    Chrome DevTools, where the user can watch and act: give it only to the user.
     """
     if profile_uuid and (os or os_version or arch):
         raise UsageError(
@@ -421,6 +457,17 @@ async def surfsky_session_start(
     options = session_options(
         proxy, country, region, city, os, os_version, arch, block_resources
     )
+    if url:
+        if (
+            profile_uuid
+            or "fingerprint" in options
+            or isinstance(options.get("proxy"), str)
+        ):
+            raise UsageError(
+                "url opens the page through the Scraping API, which picks the fingerprint: "
+                "drop profile_uuid, os, os_version, arch and a proxy URL, or drop url"
+            )
+        options["url"] = with_scheme(url)
     registry = get_registry(ctx)
     live = await registry.start(
         owner=connection_id(ctx) if registry.hosted else None,
@@ -432,6 +479,14 @@ async def surfsky_session_start(
     urls = cli.urls(live.session)
     urls.pop("screencast", None)
     pages = (live.session.get("inspector") or {}).get("pages") or [{}]
+    opened = live.session.get("page") or {}
+    challenge = opened.get("challenge")
+    note = f"bills in 30-second steps until surfsky_session_stop or {live.idle_timeout} s without a tool call"
+    if challenge:
+        solved = "solved" if challenge["solved"] else "not solved"
+        note = f"{challenge['kind']} met, {solved}; {note}"
+    if opened:
+        note = f"the page is open: call surfsky_snapshot; {note}"
     return result(
         {
             "session_id": live.id,
@@ -439,8 +494,11 @@ async def surfsky_session_start(
             "idle_timeout": live.idle_timeout,
             "live_url": pages[0].get("devtools_url"),
             **urls,
-            "note": f"bills in 30-second steps until surfsky_session_stop or {live.idle_timeout} s without a tool call",
-        }
+            "url": opened.get("url"),
+            "status": opened.get("status"),
+            "note": note,
+        },
+        {"title": opened.get("title")} if opened else None,
     )
 
 
@@ -623,10 +681,12 @@ async def surfsky_navigate(
     find= or a higher limit lists the rest. Use it for a page that needs clicks,
     scrolling, a form or a login; to only read a page, surfsky_scrape is cheaper and
     starts no session. A bot challenge page is passed, captcha solves are billed
-    where the account pays for solving, and note reports it; a captcha on an
-    ordinary page is never solved here. If note says not solved or block_page, or the
-    title and snapshot lack the expected content, the page is not the real one
-    whatever the status.
+    where the account pays for solving, and note reports it. A Turnstile, PerimeterX
+    or DataDome captcha inside a page is solved by the session before the result
+    returns, and note says page_captcha met, solved or not solved; if it says still
+    being solved, do not click it, call surfsky_wait. If note says not solved or
+    block_page, or the title and snapshot lack the expected content, the page is not
+    the real one whatever the status.
     """
     if (url is None) == (go is None):
         raise UsageError("pass url, or go (back, forward, reload), not both")
@@ -649,6 +709,8 @@ async def surfsky_navigate(
         ):
             if note:
                 live.note = f"{live.note}; {note}" if live.note else note
+        watch(page)
+        await solve_captcha(live, deadline - REPLY_MARGIN)
         return await action_result(live, before, want_snapshot=snapshot, status=True)
 
 
@@ -1172,6 +1234,8 @@ async def surfsky_act(
                 hint = "see what the page shows below, then send what is left in another call"
                 return await step_failure(live, before, late, index, todo, hint)
         extra = {"steps": len(todo)} if steps else {}
+        if live.solving:
+            await solve_captcha(live, deadline)
         return await action_result(
             live, before, want_snapshot=snapshot, action=True, **extra
         )
@@ -1299,6 +1363,7 @@ async def surfsky_tab(
             )
         if action == "new":
             page = await browser.new_page()
+            await auto_solve(page)
             if url:
                 await page.goto(with_scheme(url))
             live.page, live.state["target_id"] = page, page.target_id
@@ -1307,6 +1372,7 @@ async def surfsky_tab(
         if action == "switch":
             page = find_tab(live, require(tab, action, "tab"))
             await page.bring_to_front()  # a hidden tab's screenshot hangs
+            await auto_solve(page)
             live.page, live.state["target_id"] = page, page.target_id
             header, page_data = await page_state(live, tab=page.target_id[:8])
             return result(header, page_data)
@@ -1403,6 +1469,10 @@ async def surfsky_scrape(
         }
         built = {name: value for name, value in built.items() if value is not None}
         image = base64.b64decode(scraped.screenshot) if scraped.screenshot else None
+        served = scraped.proxy
+        served_by = served and " ".join(
+            filter(None, (served.type, served.country, served.region, served.city))
+        )
         challenge = scraped.challenge
         note = challenge and (
             f"{challenge.kind} met, {'solved' if challenge.solved else 'not solved'}"
@@ -1427,8 +1497,13 @@ async def surfsky_scrape(
                 else None
             )
         built = build(data, text_formats, main_content=only_main_content)
-    header: dict[str, Any] = {"url": built.get("url"), "status": built.get("status")}
-    header["note"] = note
+        served_by = None
+    header: dict[str, Any] = {
+        "url": built.get("url"),
+        "status": built.get("status"),
+        "proxy": served_by,
+        "note": note,
+    }
     page: dict[str, Any] = {"title": built.get("title")}
     parts: list[str] = []
     cut: list[str] = []
