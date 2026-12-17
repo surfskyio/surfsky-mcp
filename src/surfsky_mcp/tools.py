@@ -48,6 +48,8 @@ ACTION_LIMIT = 80
 EVALUATE_MAX_CHARS = 30_000
 MAX_STEPS = 20
 STEPS_TIMEOUT = 45.0
+MAX_TYPED = 50
+INSERT_WAIT = 1.0
 TEXT_WAIT = 3.0
 ELEMENT_TIMEOUT = 10.0
 MAX_ELEMENT_TIMEOUT = 30.0
@@ -84,8 +86,8 @@ SessionId = Annotated[
 Target = Annotated[
     str | None,
     Field(
-        description="CSS selector, @N from a snapshot of this page, or text=words (the first visible "
-        "element whose name contains the words). No XPath."
+        description="CSS selector, @N from a snapshot of this page, or text=words (the visible "
+        "element named so, else the first whose name contains them). No XPath."
     ),
 ]
 ProfileUuid = Annotated[
@@ -132,6 +134,13 @@ WaitUntil = Annotated[
         description="Load state that ends the navigation: 'load' (default); 'domcontentloaded' (faster on heavy "
         "pages; then surfsky_wait for what you need); 'commit' (first response); 'networkidle' (busy pages "
         "never reach it and time out)."
+    ),
+]
+ScrapeWaitUntil = Annotated[
+    Literal["domcontentloaded", "load", "networkidle", "commit"] | None,
+    Field(
+        description="Load state to wait for. Omit it: the Scraping API then waits for the page to "
+        "settle, where 'load' can time out on a page that keeps asking for a blocked image."
     ),
 ]
 NavTimeout = Annotated[
@@ -968,8 +977,33 @@ FIELD = r"""(selector, mark) => {
 }"""
 
 
+MOVED_FOCUS = (
+    "the page moved focus away while typing and the text did not arrive: "
+    "a dialog may have opened"
+)
+
+
+async def insert(page: Any, css: str | None, text: str) -> None:
+    before = await page.evaluate(FIELD, css, False)
+    if before and not before["focused"]:
+        raise ValueError(MOVED_FOCUS)
+    await page.send("Input.insertText", {"text": text})
+    if not before or before["value"] is None:
+        return
+    with anyio.move_on_after(INSERT_WAIT):  # an editor may redraw its text later
+        while await page.evaluate(FIELD, css, False) == before:
+            await anyio.sleep(0.1)
+        return
+    await page.keyboard.type(text)
+
+
 async def enter(
-    page: Any, css: str | None, text: str, target: str, replace: bool = False
+    page: Any,
+    css: str | None,
+    text: str,
+    target: str,
+    timeout: float,
+    replace: bool = False,
 ) -> None:
     """Type into `css`, or into the focused element.
 
@@ -977,26 +1011,33 @@ async def enter(
     opens under the click or between the click and the keys. Typing is repeated only
     when no key was sent; after that the page may have used the text (a chat box that
     clears itself, a code field that submits) and a second run would double it."""
+    if css:
+        try:
+            await page.wait_for_selector(css, timeout=timeout)
+        except BrowserTimeoutError:
+            raise TimeoutError(f"{target} was not visible within {timeout:g} s") from None
     before = await page.evaluate(FIELD, css, True)
+    typed = text if len(text) <= MAX_TYPED else text[:1]
     if css is None:
         if not (before and before["editable"]):
             raise ValueError(
                 "no editable element has focus; type with the field as target"
             )
-        await page.keyboard.type(text)
+        await page.keyboard.type(typed)
     else:
         send = page.fill if replace else page.type
         try:
-            await send(css, text)
+            await send(css, typed)
         except ValueError as exc:
             if "did not take focus" not in str(exc):
                 raise
             await anyio.sleep(REFOCUS_WAIT)  # the click did not focus it: no key was sent
             try:
-                await send(css, text)
+                await send(css, typed)
             except ValueError:
-                # the SDK's message carries the selector, which the page controls
                 raise ValueError(f"{target} did not take focus") from None
+    if typed != text:
+        await insert(page, css, text[1:])
     after = None
     with suppress(SurfskyError):  # typing that navigates leaves no field to read
         after = await page.evaluate(FIELD, css, False)
@@ -1010,10 +1051,7 @@ async def enter(
         and not after["focused"]
         and " ".join(text.split()) not in " ".join(after["value"].split())
     ):
-        raise ValueError(
-            "the page moved focus away while typing and the text did not arrive: "
-            "a dialog may have opened"
-        )
+        raise ValueError(MOVED_FOCUS)
 
 
 Action = Literal[
@@ -1047,6 +1085,23 @@ class Step(BaseModel):
     delta_y: float | None = None
 
 
+async def select_option(page: Any, css: str, value: str | None, target: str) -> None:
+    try:
+        try:
+            await page.select_option(css, value)
+        except ValueError as exc:
+            if not str(exc).endswith(f"has no option {value!r}"):
+                raise
+            await page.select_option(css, label=value)
+    except ValueError as exc:
+        message = str(exc).replace(repr(css), target)
+        if message.endswith(f"has no option {value!r}") or message.startswith(
+            "nothing matches"
+        ):
+            raise NotFound(message) from None
+        raise ValueError(message) from None
+
+
 async def perform(live: BrowserSession, step: Step, timeout: float, later: bool) -> None:
     page = live.page
     target = step.target or ""
@@ -1061,26 +1116,19 @@ async def perform(live: BrowserSession, step: Step, timeout: float, later: bool)
                 await page.dblclick(css, modifiers=step.modifiers, timeout=timeout)
         case "fill":
             css = await resolve_target(live, target, later=later)
-            await enter(page, css, step.text or "", target, replace=True)
+            await enter(page, css, step.text or "", target, timeout, replace=True)
         case "type":
             css = (
                 None
                 if target == cli.FOCUSED
                 else await resolve_target(live, target, later=later)
             )
-            await enter(page, css, step.text or "", target)
+            await enter(page, css, step.text or "", target, timeout)
         case "press":
             await page.keyboard.press(step.key, modifiers=step.modifiers)
         case "select":
             css = await resolve_target(live, target, later=later)
-            try:
-                try:
-                    await page.select_option(css, step.value)
-                except ValueError:
-                    await page.select_option(css, label=step.value)
-            except ValueError:
-                # the SDK's message carries the selector, which the page controls
-                raise NotFound(f"{target} has no option {step.value!r}") from None
+            await select_option(page, css, step.value, target)
         case "scroll":
             if target:
                 css = await resolve_target(live, target, later=later)
@@ -1175,7 +1223,7 @@ async def surfsky_act(
         Field(
             gt=0,
             le=MAX_ELEMENT_TIMEOUT,
-            description="Seconds allowed per action, including finding the element (default 10, at most 30).",
+            description="Seconds to wait for the element (default 10, at most 30).",
         ),
     ] = ELEMENT_TIMEOUT,
     snapshot: IncludeSnapshot = True,
@@ -1216,23 +1264,21 @@ async def surfsky_act(
         watch(live.page)
         deadline = anyio.current_time() + STEPS_TIMEOUT
         for index, step in enumerate(todo):
+            if index and anyio.current_time() > deadline:
+                late = TimeoutError(
+                    f"the call reached {STEPS_TIMEOUT:.0f} s, the limit of one call, "
+                    "before this step started"
+                )
+                hint = "see what the page shows below, then send what is left in another call"
+                return await step_failure(live, before, late, index, todo, hint)
             try:
-                with anyio.move_on_after(deadline - anyio.current_time()) as call:
-                    if index:
-                        await wait_for_load(live.page)
-                    with anyio.fail_after(timeout):
-                        await perform(live, step, timeout, later=index > 0)
+                if index:
+                    await wait_for_load(live.page)
+                await perform(live, step, timeout, later=index > 0)
             except Exception as exc:
                 if steps is None:
                     raise
                 return await step_failure(live, before, exc, index, todo)
-            if call.cancelled_caught:
-                late = TimeoutError(
-                    f"the call reached {STEPS_TIMEOUT:.0f} s, the limit of one call, "
-                    "before this step finished"
-                )
-                hint = "see what the page shows below, then send what is left in another call"
-                return await step_failure(live, before, late, index, todo, hint)
         extra = {"steps": len(todo)} if steps else {}
         if live.solving:
             await solve_captcha(live, deadline)
@@ -1409,7 +1455,7 @@ async def surfsky_scrape(
             description="CSS selector to wait for before reading, for content that appears after load."
         ),
     ] = None,
-    wait_until: WaitUntil = "load",
+    wait_until: ScrapeWaitUntil = None,
     timeout: NavTimeout = NAV_TIMEOUT,
     max_chars: MaxChars = DEFAULT_MAX_CHARS,
     profile_uuid: ProfileUuid = None,
@@ -1481,8 +1527,9 @@ async def surfsky_scrape(
         # The SDK stops the session on exit and shields that stop from cancellation.
         async with client.browser(profile_uuid=profile_uuid, **options) as browser:
             before = await browser.url()
-            nav = browser.goto(with_scheme(url), wait_until=wait_until, timeout=timeout)
-            note = await navigate(browser, nav, wait_until, before)
+            state = wait_until or "load"
+            nav = browser.goto(with_scheme(url), wait_until=state, timeout=timeout)
+            note = await navigate(browser, nav, state, before)
             if wait_for:
                 await browser.wait_for_selector(wait_for, timeout=timeout)
             data: dict[str, Any] = {

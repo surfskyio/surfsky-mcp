@@ -1000,7 +1000,7 @@ async def test_act_select_takes_the_visible_label_when_no_value_matches(client, 
     async def select_option(selector, value=None, *, label=None):
         tried.append((value, label))
         if label != "Two":
-            raise ValueError("no option")
+            raise ValueError(f"{selector!r} has no option {label or value!r}")
 
     browser.select_option = select_option
     chosen = await client.call_tool(
@@ -1012,6 +1012,26 @@ async def test_act_select_takes_the_visible_label_when_no_value_matches(client, 
     assert "by_label" not in schema["surfsky_act"]["properties"]
     for name in ("surfsky_session_start", "surfsky_scrape"):
         assert "proxy_type" not in schema[name]["properties"]
+
+
+async def test_act_select_says_why_the_option_was_not_chosen(client, fakes):
+    await client.call_tool("surfsky_navigate", {"url": "https://e.test/"})
+    browser = fakes.browsers[0]
+
+    async def select_option(selector, value=None, *, label=None):
+        raise ValueError(f"{selector!r} did not take focus")
+
+    browser.select_option = select_option
+    await client.call_tool("surfsky_snapshot", {})
+    error = error_of(
+        await client.call_tool(
+            "surfsky_act",
+            {"action": "select", "target": "@1", "value": "two", "snapshot": False},
+        )
+    )
+    assert error["code"] == "error"
+    assert error["message"].startswith("@1 did not take focus")
+    assert "a.first" not in error["message"]
 
 
 async def test_act_select_missing_option_is_not_found(client, fakes):
@@ -1034,23 +1054,72 @@ async def test_act_select_missing_option_is_not_found(client, fakes):
     assert "a.first" not in error["message"]
 
 
-async def test_act_action_timeout(client, fakes):
+LONG = "Is the apartment on Baker Street still available from February?"
+
+
+def inserted(browser) -> list[str]:
+    sent = [args for _, args, _ in browser.called("send")]
+    return [params["text"] for method, params in sent if method == "Input.insertText"]
+
+
+async def test_act_long_text_is_inserted_after_its_first_letter(client, fakes):
     await client.call_tool("surfsky_navigate", {"url": "https://e.test/"})
     browser = fakes.browsers[0]
-    browser.fill_gate = anyio.Event()  # never set: fill() hangs forever
-    error = error_of(
-        await client.call_tool(
-            "surfsky_act",
-            {
-                "action": "fill",
-                "target": "#q",
-                "text": "x",
-                "timeout": 0.05,
-                "snapshot": False,
-            },
-        )
+    step = {"text": LONG, "snapshot": False}
+    filled = await client.call_tool(
+        "surfsky_act", {"action": "fill", "target": "#q", **step}
     )
-    assert error["code"] == "timeout"
+    assert not filled.is_error and browser.field["value"] == LONG
+    assert browser.called("fill")[0][1] == ("#q", "I") and inserted(browser) == [LONG[1:]]
+    typed = await client.call_tool(
+        "surfsky_act", {"action": "type", "target": "@focused", **step}
+    )
+    assert not typed.is_error and browser.field["value"] == LONG * 2
+    assert browser.keyboard.called("type")[0][1] == ("I",)
+
+
+async def test_act_long_text_is_typed_into_a_field_that_ignores_the_insert(
+    client, fakes, monkeypatch
+):
+    monkeypatch.setattr("surfsky_mcp.tools.INSERT_WAIT", 0.2)
+    await client.call_tool("surfsky_navigate", {"url": "https://e.test/"})
+    browser = fakes.browsers[0]
+    browser.ignores_inserted = True
+    fill = {"action": "fill", "target": "#q", "text": LONG, "snapshot": False}
+    assert not (await client.call_tool("surfsky_act", fill)).is_error
+    assert browser.keyboard.called("type")[0][1] == (LONG[1:],)
+    assert browser.field["value"] == LONG
+
+
+async def test_act_long_text_is_not_inserted_where_the_page_moved_focus(client, fakes):
+    await client.call_tool("surfsky_navigate", {"url": "https://e.test/"})
+    browser = fakes.browsers[0]
+    browser.focus_steals = 1
+    fill = {"action": "fill", "target": "#q", "text": LONG, "snapshot": False}
+    error = error_of(await client.call_tool("surfsky_act", fill))
+    assert "moved focus" in error["message"] and inserted(browser) == []
+
+
+async def test_act_timeout_is_for_the_element_and_not_for_the_action(client, fakes):
+    await client.call_tool("surfsky_navigate", {"url": "https://e.test/"})
+    browser = fakes.browsers[0]
+    await client.call_tool("surfsky_snapshot", {})
+    fill = {"action": "fill", "target": "@1", "text": "x", "timeout": 0.05}
+
+    async def select_option(selector, value=None, *, label=None):
+        await anyio.sleep(0.2)
+
+    browser.select_option = select_option
+    select = {"action": "select", "target": "#s", "value": "two", "timeout": 0.05}
+    assert not (await client.call_tool("surfsky_act", select)).is_error
+
+    async def wait_for_selector(selector, *, timeout):
+        raise BrowserTimeoutError(f"{selector!r} was not visible within {timeout} s")
+
+    browser.wait_for_selector = wait_for_selector
+    error = error_of(await client.call_tool("surfsky_act", fill))
+    assert error["code"] == "timeout" and browser.called("fill") == []
+    assert error["message"] == "@1 was not visible within 0.05 s"
 
 
 async def test_act_runs_steps_in_order_with_one_result(client, fakes):
@@ -1082,7 +1151,7 @@ async def test_act_steps_stop_at_the_first_failure(client, fakes):
     browser = fakes.browsers[0]
 
     async def fail_select(selector, value=None, *, label=None):
-        raise ValueError("no option")
+        raise ValueError(f"{selector!r} has no option {label or value!r}")
 
     browser.select_option = fail_select
     result = await client.call_tool(
@@ -1130,31 +1199,22 @@ async def test_act_step_failure_names_the_step_when_the_page_cannot_be_read(
     assert text_of(result).startswith("error [error] at step 2 of 2 (select):")
 
 
-async def test_act_steps_stop_at_the_time_limit(client, fakes, monkeypatch):
+async def test_act_starts_no_step_after_the_time_limit(client, fakes, monkeypatch):
     from surfsky_mcp import tools
 
     monkeypatch.setattr(tools, "STEPS_TIMEOUT", 0.2)  # less than one wait_for_load
     await client.call_tool("surfsky_navigate", {"url": "https://e.test/"})
     browser = fakes.browsers[0]
     press = {"action": "press", "key": "Tab"}
-    started = anyio.current_time()
     result = await client.call_tool("surfsky_act", {"steps": [press, press, press]})
     error = error_of(result)
-    assert error["code"] == "timeout" and error["step"] == 2
+    assert error["code"] == "timeout" and error["step"] == 3
+    assert "limit of one call" in error["message"]
     assert "longer timeout" not in error["hint"]
-    assert len(browser.keyboard.called("press")) == 1
+    assert len(browser.keyboard.called("press")) == 2
     text = text_of(result)
-    assert text.startswith("error [timeout] at step 2 of 3 (press):")
-    assert "step 1 is done" in text and '[@1] link "x"' in text
-    # a step that hangs is cut at the limit of the call, not at its own timeout
-    monkeypatch.setattr(tools, "STEPS_TIMEOUT", 0.5)
-    browser.fill_gate = anyio.Event()  # never set
-    fill = {"action": "fill", "target": "#q", "text": "x"}
-    started = anyio.current_time()
-    hung = error_of(await client.call_tool("surfsky_act", {"steps": [press, fill]}))
-    assert hung["step"] == 2 and "limit of one call" in hung["message"]
-    assert anyio.current_time() - started < 5
-    browser.fill_gate = None
+    assert text.startswith("error [timeout] at step 3 of 3 (press):")
+    assert "steps 1-2 are done" in text and '[@1] link "x"' in text
     slow = await client.call_tool("surfsky_act", {**press, "timeout": 600})
     assert slow.is_error
 
@@ -1280,7 +1340,10 @@ async def test_scrape_uses_a_throwaway_browser(client, fakes):
         browser.kwargs["proxy"].country == "de"
         and browser.kwargs["fingerprint"].os == "mac"
     )
-    assert browser.called("goto")[0][1] == ("https://example.com",)
+    assert browser.called("goto")[0][1:] == (
+        ("https://example.com",),
+        {"wait_until": "load", "timeout": 30.0},
+    )
     assert browser.called("wait_for_selector")[0][1] == ("#ready",)
     assert browser.stopped and fakes.client.profiles.started == []  # no registry session
     assert data["url"] == "https://example.com" and data["status"] == 200
@@ -1320,7 +1383,7 @@ async def test_scrape_goes_to_the_scraping_api_by_default(client, fakes):
     assert fakes.client.browsers == [] and url == "https://e.test"
     assert sent["formats"] == ["markdown", "links", "screenshot"]
     assert sent["only_main_content"] is True and sent["timeout"] == 5000
-    assert sent["block_resources"] == ["font"] and sent["wait_until"] == "load"
+    assert sent["block_resources"] == ["font"] and sent["wait_until"] is None
     assert sent["screenshot_options"].format == "jpeg"
     assert data["status"] == 200 and data["note"] == "challenge_page met, solved"
     assert data["proxy"] == "residential US"

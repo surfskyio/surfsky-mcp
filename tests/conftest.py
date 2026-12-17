@@ -92,6 +92,7 @@ class FakePage(Recorder):
         self.field = {"editable": True, "value": "", "focused": True}
         self.focus_steals = 0
         self.focus_misses = 0
+        self.ignores_inserted = False
         self.challenge = ChallengeResult(status="none")
         self.check_error = None
 
@@ -194,6 +195,8 @@ class FakePage(Recorder):
 
     async def send(self, method, params=None):
         self.calls.append(("send", (method, params), {}))
+        if method == "Input.insertText" and not self.ignores_inserted:
+            self.typed(params["text"])
         if method == "Page.getLayoutMetrics":
             return {"cssVisualViewport": {"clientHeight": 1000}}
         if method == "Captcha.solve":

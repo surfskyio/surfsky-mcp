@@ -117,10 +117,12 @@ Claude Desktop:
 
 Targets are a CSS selector, `@N` from a snapshot of the same tab and URL, or
 `text=words`. No XPath. Iframe and shadow-root contents are not in the snapshot.
+A custom element that only wraps one native control, such as a design-system
+button, is listed as that control.
 
-`surfsky_act` with `steps` runs up to 20 actions in one call, within 45 seconds.
-The first failing step stops the run; the error names it and carries the page
-state.
+`surfsky_act` with `steps` runs up to 20 actions in one call and starts none after
+45 seconds. The first failing step stops the run; the error names it and carries
+the page state.
 
 `surfsky_scrape` goes through the Scraping API, which serves the page from a
 browser started for the request or shared with your other scrapes; a proxy
@@ -203,8 +205,9 @@ challenge. If a site blocks every fresh browser, use a session with a saved
 | `surfsky_snapshot` rows                          | 500; `limit` raises it, `find` narrows        |
 | Snapshot in `surfsky_navigate` and `surfsky_act` | first 80 rows                                 |
 | `surfsky_read` with `selector` and `limit`       | 100 elements                                  |
-| `surfsky_act` `steps`                            | 20 actions, 45 s per call                     |
-| `surfsky_act` `timeout`, per action              | 10 s, at most 30                              |
+| `surfsky_act` `steps`                            | 20 actions, none started after 45 s           |
+| `surfsky_act` `timeout`, to find the element     | 10 s, at most 30                              |
+| Text typed by `surfsky_act`                      | 50 chars; longer text is inserted at once     |
 | `timeout` of navigate, scrape and wait           | 30 s by default                               |
 | Tabs per session                                 | 5                                             |
 
