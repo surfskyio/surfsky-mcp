@@ -63,11 +63,9 @@ def result(
     image: bytes | None = None,
     image_format: str = "png",
 ) -> CallToolResult:
-    """`header` is what the server observed, and all of the structured content.
+    """`header` is what the server observed; `page` comes from the page and is fenced.
 
-    `page` is page-controlled: it is rendered inside the fence in the text, with
-    `body` below it, and nowhere else. A host may feed structured content to the
-    model, where there is no fence.
+    With `page` there is no structured content: a host shows that in place of the text.
     """
     header = {key: value for key, value in header.items() if value is not None}
     text = render(header)
@@ -78,10 +76,15 @@ def result(
     content: list[ContentBlock] = [TextContent(type="text", text=text)]
     if image is not None:
         content.append(Image(data=image, format=image_format).to_image_content())
-    return CallToolResult(content=content, structured_content=plain(header))
+    return CallToolResult(
+        content=content, structured_content=plain(header) if page is None else None
+    )
 
 
-def error_result(exc: BaseException, *, hint: str | None = None) -> CallToolResult:
+def error_result(
+    exc: BaseException, *, hint: str | None = None, structured: bool = False
+) -> CallToolResult:
+    """A `CDPError` message comes from the page: no structured content unless asked."""
     if isinstance(exc, UsageError):
         code, message = "usage", str(exc)
     else:
@@ -105,6 +108,8 @@ def error_result(exc: BaseException, *, hint: str | None = None) -> CallToolResu
     text += f"\nhint: {hint}" if hint else ""
     return CallToolResult(
         content=[TextContent(type="text", text=text)],
-        structured_content={"error": payload},
+        structured_content={"error": payload}
+        if structured or not isinstance(exc, CDPError)
+        else None,
         is_error=True,
     )

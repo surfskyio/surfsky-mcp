@@ -42,8 +42,7 @@ async def auto_solve(page: Page) -> None:
 
 @dataclass
 class BrowserSession(Attached):
-    """One session this server owns. `browser` and `page` are None until connected,
-    which only the registry sees: it connects a session before a tool gets it."""
+    """One session this server owns. `browser` and `page` are None until connected."""
 
     browser: Browser = cast(Browser, None)
     page: Page = cast(Page, None)

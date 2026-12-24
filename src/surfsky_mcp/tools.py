@@ -520,7 +520,7 @@ async def surfsky_session_stop(
         str,
         Field(
             description="The session to stop: any session id on the account.",
-            # schema only: a pydantic pattern refuses the call before the tool, with no error code
+            # schema only: an enforced pattern fails before the tool, with no error code
             json_schema_extra={"pattern": SESSION_ID_PATTERN},
         ),
     ],
@@ -611,10 +611,7 @@ def snapshot_result(
     data: dict[str, Any],
     details: bool = False,
 ) -> CallToolResult:
-    """The walker's rows as text, with no structured content at all: a host feeds
-    the model a result's structured content when it has one.
-
-    A ref targets a row, so its selector is left out, and its href too unless
+    """A ref targets a row, so its selector is left out, and its href too unless
     another row has the same role and name."""
     if missing := data["total"] - len(data["items"]):
         header["more"] = (
@@ -638,9 +635,7 @@ def snapshot_result(
         lines.append(
             snapshot.render_items({"items": [], "total": 0, "unreachable": unreachable})
         )
-    out = result(header, "\n".join(lines))
-    out.structured_content = None
-    return out
+    return result(header, "\n".join(lines))
 
 
 async def action_result(
@@ -1164,7 +1159,7 @@ async def step_failure(
     hint: str | None = None,
 ) -> CallToolResult:
     """The failed step's error with the page as the steps before it left it."""
-    failed = error_result(exc, hint=hint)
+    failed = error_result(exc, hint=hint, structured=True)
     error = (failed.structured_content or {})["error"]
     error["step"] = index + 1
     done = (

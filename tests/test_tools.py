@@ -226,11 +226,11 @@ async def test_session_start_with_url_keeps_the_browser_that_reached_the_page(
         "surfsky_session_start",
         {"url": "e.test/shop", "country": "us", "idle_timeout": 120},
     )
-    data = result.structured_content
+    data = header_of(result)
     assert (data["session_id"], data["url"], data["status"]) == (
         "S1",
         "https://e.test/shop",
-        200,
+        "200",
     )
     assert text_of(result).endswith("\ntitle: Hi\n</untrusted-page-content>")
     assert data["note"].startswith("the page is open: call surfsky_snapshot; bills")
@@ -415,6 +415,78 @@ async def test_navigate_auto_starts_default_and_fences_page_text(client, fakes):
     assert "note:" not in text_of(second)
 
 
+async def test_a_result_with_page_content_has_no_structured_content(
+    client, fakes, monkeypatch
+):
+    from surfsky import CDPError
+
+    from surfsky_mcp import tools
+
+    async def cloud(settings):
+        return {"plan": "pro"}
+
+    monkeypatch.setattr(tools, "cloud_status", cloud)
+    started = await client.call_tool("surfsky_session_start", {"url": "e.test"})
+    on = {"session_id": "S1"}
+    browser = fakes.browsers[0]
+    browser.evaluate_result = {"found": "script"}
+    evaluate = {"expression": "1", **on}
+    for result, header, page in (
+        (started, "session_id: S1\n", "title: Hi\n"),
+        (
+            await client.call_tool("surfsky_scrape", {"url": "e.test"}),
+            "url: https://e.test\nstatus: 200\n",
+            "\n# Hi\n",
+        ),
+        (
+            await client.call_tool("surfsky_read", on),
+            "session_id: S1\nurl: about:blank\nformat: markdown\n",
+            "\n# Hi\n",
+        ),
+        (
+            await client.call_tool("surfsky_evaluate", evaluate),
+            "session_id: S1\nurl: about:blank\n",
+            '{"found": "script"}',
+        ),
+        (
+            await client.call_tool("surfsky_tab", {"action": "list", **on}),
+            "session_id: S1\ncount: 1\n",
+            "id: T1\nactive: true\n",
+        ),
+    ):
+        assert result.structured_content is None, header
+        head, fenced = text_of(result).split("<untrusted-page-content", 1)
+        assert header in head and page in fenced
+
+    async def throw(*args, **kwargs):
+        raise CDPError("evaluate failed: Error: boom")
+
+    browser.evaluate = throw
+    failed = await client.call_tool("surfsky_evaluate", evaluate)
+    assert failed.is_error and failed.structured_content is None
+    head, fenced = text_of(failed).split("<untrusted-page-content", 1)
+    assert head.startswith("error [browser]: ") and "Error: boom\n" in fenced
+    browser.click = throw
+    step = await client.call_tool(
+        "surfsky_act", {"steps": [{"action": "click", "target": "#go"}], **on}
+    )
+    assert error_of(step) == {
+        "code": "browser",
+        "hint": None,
+        "retryable": False,
+        "step": 1,
+    }
+    assert "Error: boom\n" in text_of(step).split("<untrusted-page-content", 1)[1]
+
+    for name, args, key in (
+        ("surfsky_status", {}, "plan"),
+        ("surfsky_session_list", {}, "sessions"),
+        ("surfsky_session_stop", on, "stopped"),
+        ("surfsky_session_start", {}, "session_id"),
+    ):
+        assert key in (await client.call_tool(name, args)).structured_content, name
+
+
 async def test_page_values_are_inside_the_fence_and_not_in_structured_content(
     client, fakes
 ):
@@ -429,7 +501,7 @@ async def test_page_values_are_inside_the_fence_and_not_in_structured_content(
 
     fakes.client.scrape = marked
     started = await client.call_tool("surfsky_session_start", {"url": "e.test"})
-    on = {"session_id": started.structured_content["session_id"]}
+    on = {"session_id": header_of(started)["session_id"]}
     browser = fakes.browsers[0]
     browser._title = f"title {marker}\u200b"
 
@@ -454,7 +526,7 @@ async def test_page_values_are_inside_the_fence_and_not_in_structured_content(
 
     browser.evaluate = throw
     failed = await client.call_tool("surfsky_evaluate", {"expression": "1", **on})
-    assert error_of(failed) == {"code": "browser", "hint": None, "retryable": False}
+    assert failed.is_error and failed.structured_content is None
     results["CDPError"] = failed
     for name, result in results.items():
         head, fenced = text_of(result).split("<untrusted-page-content", 1)
@@ -465,21 +537,21 @@ async def test_page_values_are_inside_the_fence_and_not_in_structured_content(
         fenced = text_of(results[name]).split("<untrusted-page-content", 1)[1]
         assert f"title: title {marker}\n" in fenced and f"{value} {marker}" in fenced
     assert f'"message": "dialog {marker}"' in text_of(results["surfsky_read"])
-    assert results["surfsky_read"].structured_content == {
+    assert header_of(results["surfsky_read"]) == {
         "session_id": "S1",
         "url": "about:blank",
         "format": "markdown",
-        "dialogs": 1,
+        "dialogs": "1",
     }
-    assert results["surfsky_tab"].structured_content == {"session_id": "S1", "count": 1}
+    assert header_of(results["surfsky_tab"]) == {"session_id": "S1", "count": "1"}
 
 
 async def test_navigate_history_and_validation(client, fakes):
     await client.call_tool("surfsky_navigate", {"url": "https://e.test/a"})
     back = await client.call_tool("surfsky_navigate", {"go": "back", "snapshot": False})
     assert (
-        back.structured_content["url"] == "https://e.test/prev"
-        and back.structured_content["navigated"] is True
+        header_of(back)["url"] == "https://e.test/prev"
+        and header_of(back)["navigated"] == "true"
     )
     assert fakes.browsers[0].called("wait_for_load_state")
     assert "[@1]" not in text_of(back)
@@ -504,11 +576,11 @@ async def test_session_solves_free_captchas_and_reports_them(client, fakes):
         )
     browser.cdp.emit("Captcha.solveFailed", {"status": "failed", "type": "perimeterx"})
     waited = await client.call_tool("surfsky_wait", {"seconds": 0.01})
-    assert waited.structured_content["note"] == (
+    assert header_of(waited)["note"] == (
         "page_captcha met, solved (turnstile); page_captcha met, not solved (perimeterx)"
     )
     again = await client.call_tool("surfsky_wait", {"seconds": 0.01})
-    assert "note" not in again.structured_content
+    assert "note" not in header_of(again)
     await client.call_tool("surfsky_tab", {"action": "new"})
     assert browser.pages[1].called("send")[0][1] == armed
     browser.pages[1].calls.clear()
@@ -527,7 +599,7 @@ async def test_navigate_and_act_return_the_page_behind_a_captcha(
     browser.calls.clear()
     blocked = {"url": "https://e.test/blocked", "snapshot": False}
     solved = await client.call_tool("surfsky_navigate", blocked)
-    assert solved.structured_content["note"] == "page_captcha met, solved (perimeterx)"
+    assert header_of(solved)["note"] == "page_captcha met, solved (perimeterx)"
     asked = [call[1][1]["type"] for call in browser.called("send")[:2]]
     assert asked == ["turnstile", "perimeterx"]
 
@@ -537,11 +609,11 @@ async def test_navigate_and_act_return_the_page_behind_a_captcha(
     assert "Captcha.solve" not in [call[1][0] for call in browser.called("send")]
     browser.cdp.emit("Captcha.solveStarted", {"type": "perimeterx"})
     acted = await client.call_tool("surfsky_act", plain)
-    assert acted.structured_content["note"] == "page_captcha met, solved (perimeterx)"
+    assert header_of(acted)["note"] == "page_captcha met, solved (perimeterx)"
 
     monkeypatch.setattr(tools, "NAVIGATE_BUDGET", tools.REPLY_MARGIN + 0.2)
     late = await client.call_tool("surfsky_navigate", blocked)
-    assert late.structured_content["note"].endswith(
+    assert header_of(late)["note"].endswith(
         "a captcha is still being solved: call surfsky_wait"
     )
 
@@ -753,10 +825,10 @@ async def test_read_and_scrape_cut_at_10000_chars_by_default(client, fakes):
     browser.content = content
     cut = await client.call_tool("surfsky_read", {})
     page = text_of(cut).split("\n\n", 2)[2]
-    assert cut.structured_content["truncated"] is True and len(page) < 10_200
+    assert header_of(cut)["truncated"] == "true" and len(page) < 10_200
     assert "raise max_chars up to 200000 or pass selector]" in page
     whole = await client.call_tool("surfsky_read", {"max_chars": 20_000})
-    assert "truncated" not in whole.structured_content
+    assert "truncated" not in header_of(whole)
 
     async def scrape(url, **kwargs):
         return ScrapeResult(url=url, status=200, title="Hi", markdown="line\n" * 2500)
@@ -765,13 +837,13 @@ async def test_read_and_scrape_cut_at_10000_chars_by_default(client, fakes):
     scraped = await client.call_tool("surfsky_scrape", {"url": "https://e.test/"})
     markdown = text_of(scraped).split("\n\n", 2)[2]
     assert len(markdown) < 10_200 and "raise max_chars up to 200000]" in markdown
-    assert scraped.structured_content["truncated"] == ["markdown"]
+    assert header_of(scraped)["truncated"] == '["markdown"]'
 
 
 async def test_read_formats_selector_and_truncation(client, fakes):
     await client.call_tool("surfsky_navigate", {"url": "https://e.test/"})
     md = await client.call_tool("surfsky_read", {})
-    assert md.structured_content["format"] == "markdown"
+    assert header_of(md)["format"] == "markdown"
     assert "\n\n# Hi\n" in text_of(md)
     links = await client.call_tool("surfsky_read", {"format": "links"})
     assert "\n\nhttps://e.test/x\n</untrusted" in text_of(links)
@@ -781,7 +853,7 @@ async def test_read_formats_selector_and_truncation(client, fakes):
     missing = error_of(await client.call_tool("surfsky_read", {"selector": "#none"}))
     assert missing["code"] == "not_found"
     cut = await client.call_tool("surfsky_read", {"format": "html", "max_chars": 20})
-    assert cut.structured_content["truncated"] is True and "[truncated: " in text_of(cut)
+    assert header_of(cut)["truncated"] == "true" and "[truncated: " in text_of(cut)
 
 
 async def test_read_limit_returns_the_first_matches_as_separate_items(client, fakes):
@@ -791,7 +863,7 @@ async def test_read_limit_returns_the_first_matches_as_separate_items(client, fa
     browser.evaluate_result = ["<div><h3>A</h3><p>$1</p></div>", "<div><h3>B</h3></div>"]
     cards = await client.call_tool("surfsky_read", {"selector": ".card", "limit": 2})
     assert browser.called("evaluate")[-1][1][1:] == (".card", 2, False)
-    assert cards.structured_content["matches"] == 7
+    assert header_of(cards)["matches"] == "7"
     content = text_of(cards).split("\n\n", 2)[2].rsplit("\n", 1)[0]
     assert content == "[1 of 7]\n### A\n\n$1\n\n[2 of 7]\n### B"
     browser.evaluate_result = ["A $1", "B"]
@@ -881,10 +953,7 @@ async def test_screenshot_returns_image_block(client, fakes):
         isinstance(result.content[1], ImageContent)
         and result.content[1].mime_type == "image/jpeg"
     )
-    assert (
-        result.structured_content["format"] == "jpeg"
-        and result.structured_content["bytes"] == 9
-    )
+    assert header_of(result)["format"] == "jpeg" and header_of(result)["bytes"] == "9"
     assert fakes.browsers[0].called("bring_to_front")
     shot = fakes.browsers[0].called("screenshot")[0][2]
     assert shot == {"selector": None, "full_page": False, "format": "jpeg", "quality": 60}
@@ -898,7 +967,7 @@ async def test_evaluate_returns_json_and_uses_isolated_world(client, fakes):
     result = await client.call_tool(
         "surfsky_evaluate", {"expression": "(x) => x", "args": [1]}
     )
-    assert result.structured_content == {"session_id": "S1", "url": "https://e.test/"}
+    assert header_of(result) == {"session_id": "S1", "url": "https://e.test/"}
     assert '{"a": [1, 2]}' in text_of(result)
     call = fakes.browsers[0].called("evaluate")[-1]
     assert call[1] == ("(x) => x", 1) and call[2] == {"isolated": True}
@@ -931,8 +1000,8 @@ async def test_act_without_a_snapshot_waits_for_the_page_its_click_opens(client,
     result = await client.call_tool(
         "surfsky_act", {"action": "click", "target": "a.first", "snapshot": False}
     )
-    assert result.structured_content["url"] == "https://e.test/next"
-    assert result.structured_content["navigated"] is True
+    assert header_of(result)["url"] == "https://e.test/next"
+    assert header_of(result)["navigated"] == "true"
 
 
 async def test_act_nothing_changed_hint(client, fakes):
@@ -1448,21 +1517,21 @@ async def test_wait_conditions(client, fakes):
     assert browser.called("wait_for_url")[0][1] == ("/done",)
     assert browser.called("wait_for_function")[-1][1][1] == "Thanks"
     result = await client.call_tool("surfsky_wait", {"seconds": 0.01})
-    assert result.structured_content["url"] == "https://e.test/"
+    assert header_of(result)["url"] == "https://e.test/"
 
 
 async def test_tabs(client, fakes):
     await client.call_tool("surfsky_navigate", {"url": "https://e.test/"})
     browser = fakes.browsers[0]
     new = await client.call_tool("surfsky_tab", {"action": "new", "url": "e.test/two"})
-    assert new.structured_content["tab"] == "T2" and browser.pages[1].called("goto")[0][
-        1
-    ] == ("https://e.test/two",)
+    assert header_of(new)["tab"] == "T2" and browser.pages[1].called("goto")[0][1] == (
+        "https://e.test/two",
+    )
     listed = await client.call_tool("surfsky_tab", {"action": "list"})
     rows = text_of(listed)
     assert "id: T1\nactive: false\n" in rows and "id: T2\nactive: true\n" in rows
     switched = await client.call_tool("surfsky_tab", {"action": "switch", "tab": "0"})
-    assert switched.structured_content["tab"] == "T1" and browser.called("bring_to_front")
+    assert header_of(switched)["tab"] == "T1" and browser.called("bring_to_front")
     own = error_of(await client.call_tool("surfsky_tab", {"action": "close"}))
     assert own["code"] == "usage" and "first tab stays open" in own["message"]
     closed = await client.call_tool("surfsky_tab", {"action": "close", "tab": "T2"})
@@ -1482,7 +1551,7 @@ async def test_tabs_switch_by_id_that_looks_like_a_long_number(client, fakes):
     switched = await client.call_tool(
         "surfsky_tab", {"action": "switch", "tab": "12345678"}
     )
-    assert switched.structured_content["tab"] == "12345678"
+    assert header_of(switched)["tab"] == "12345678"
 
 
 async def test_scrape_uses_a_throwaway_browser(client, fakes):
@@ -1497,7 +1566,7 @@ async def test_scrape_uses_a_throwaway_browser(client, fakes):
             "wait_for": "#ready",
         },
     )
-    data = result.structured_content
+    data = header_of(result)
     browser = fakes.client.opened_browsers[0]
     assert (
         browser.kwargs["proxy"].country == "de"
@@ -1509,7 +1578,7 @@ async def test_scrape_uses_a_throwaway_browser(client, fakes):
     )
     assert browser.called("wait_for_selector")[0][1] == ("#ready",)
     assert browser.stopped and fakes.client.profiles.started == []  # no registry session
-    assert data["url"] == "https://example.com" and data["status"] == 200
+    assert data["url"] == "https://example.com" and data["status"] == "200"
     assert "## markdown\n# Hi\n" in text_of(result)
     assert "## links\nhttps://example.com/x\n</untrusted" in text_of(result)
     assert "session_id" not in data
@@ -1540,13 +1609,13 @@ async def test_scrape_goes_to_the_scraping_api_by_default(client, fakes):
             "timeout": 5,
         },
     )
-    (url, sent), data = fakes.client.scrapes[0], result.structured_content
+    (url, sent), data = fakes.client.scrapes[0], header_of(result)
     assert fakes.client.opened_browsers == [] and url == "https://e.test"
     assert sent["formats"] == ["markdown", "links", "screenshot"]
     assert sent["only_main_content"] is True and sent["timeout"] == 5000
     assert sent["block_resources"] == ["font"] and sent["wait_until"] is None
     assert sent["screenshot_options"].format == "jpeg"
-    assert data["status"] == 200 and data["note"] == "challenge_page met, solved"
+    assert data["status"] == "200" and data["note"] == "challenge_page met, solved"
     assert data["proxy"] == "residential US"
     assert "## links\nhttps://e.test/x\n</untrusted" in text_of(result)
     assert "# Hi" in text_of(result)
@@ -1578,9 +1647,9 @@ async def test_scrape_defaults_and_truncation(client, fakes):
     result = await client.call_tool(
         "surfsky_scrape", {"url": "https://e.test/", "max_chars": 5}
     )
-    data = result.structured_content
+    data = header_of(result)
     assert "\ntitle: Hi\n\n# Hi\n[truncated: " in text_of(result)  # markdown alone
-    assert data["truncated"] == ["markdown"]
+    assert data["truncated"] == '["markdown"]'
     assert "## markdown" not in text_of(result)  # one format: no section heading
     profile = await client.call_tool(
         "surfsky_scrape", {"url": "https://e.test/", "profile_uuid": "P1"}
@@ -1640,7 +1709,7 @@ async def test_scrape_keeps_a_page_whose_load_event_never_lands(client, monkeypa
         "surfsky_scrape", {"url": "https://slow.test", "os": "mac"}
     )
     assert not result.is_error, text_of(result)
-    data = result.structured_content
+    data = header_of(result)
     assert "partly loaded" in data["note"] and "# Hi" in text_of(result)
 
 
