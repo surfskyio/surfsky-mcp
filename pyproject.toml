@@ -25,8 +25,8 @@ classifiers = [
 ]
 dependencies = [
     "mcp>=2.2,<2.5",
-    "surfsky==0.1.5",
-    "surfsky-cli==0.0.20",
+    "surfsky==0.1.6",
+    "surfsky-cli==0.0.22",
     "anyio>=4.4",
     "httpx2>=2.5",
 ]
