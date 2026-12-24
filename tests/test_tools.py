@@ -470,12 +470,7 @@ async def test_a_result_with_page_content_has_no_structured_content(
     step = await client.call_tool(
         "surfsky_act", {"steps": [{"action": "click", "target": "#go"}], **on}
     )
-    assert error_of(step) == {
-        "code": "browser",
-        "hint": None,
-        "retryable": False,
-        "step": 1,
-    }
+    assert step.is_error and step.structured_content is None
     assert "Error: boom\n" in text_of(step).split("<untrusted-page-content", 1)[1]
 
     for name, args, key in (
@@ -1063,12 +1058,11 @@ async def test_ref_fails_when_its_element_changed_under_the_same_url(client, fak
     assert single["message"] == "@1 changed since the snapshot"
     read = await client.call_tool("surfsky_read", {"selector": "@1"})
     assert error_of(read)["code"] == "stale_ref"
-    first = error_of(
-        await client.call_tool(
-            "surfsky_act", {"steps": [{"action": "click", "target": "@1"}]}
-        )
+    first = await client.call_tool(
+        "surfsky_act", {"steps": [{"action": "click", "target": "@1"}]}
     )
-    assert first["code"] == "stale_ref" and first["step"] == 1
+    assert first.is_error and first.structured_content is None
+    assert text_of(first).startswith("error [stale_ref] at step 1 of 1 (click):")
     assert not browser.called("click")
 
 
@@ -1397,8 +1391,7 @@ async def test_act_steps_stop_at_the_first_failure(client, fakes):
             "snapshot": False,
         },
     )
-    error = error_of(result)
-    assert error["code"] == "not_found" and error["step"] == 2
+    assert result.is_error and result.structured_content is None
     assert browser.called("fill") and not browser.called("click")
     text = text_of(result)
     assert text.startswith(
@@ -1427,7 +1420,7 @@ async def test_act_step_failure_names_the_step_when_the_page_cannot_be_read(
             ]
         },
     )
-    assert error_of(result)["step"] == 2
+    assert result.is_error and result.structured_content is None
     assert text_of(result).startswith("error [error] at step 2 of 2 (select):")
 
 
@@ -1439,13 +1432,11 @@ async def test_act_starts_no_step_after_the_time_limit(client, fakes, monkeypatc
     browser = fakes.browsers[0]
     press = {"action": "press", "key": "Tab"}
     result = await client.call_tool("surfsky_act", {"steps": [press, press, press]})
-    error = error_of(result)
-    assert error["code"] == "timeout" and error["step"] == 3
-    assert "limit of one call" in error["message"]
-    assert "longer timeout" not in error["hint"]
+    assert result.is_error and result.structured_content is None
     assert len(browser.keyboard.called("press")) == 2
     text = text_of(result)
     assert text.startswith("error [timeout] at step 3 of 3 (press):")
+    assert "limit of one call" in text and "longer timeout" not in text
     assert "steps 1-2 are done" in text and '[@1] link "x"' in text
     slow = await client.call_tool("surfsky_act", {**press, "timeout": 600})
     assert slow.is_error
@@ -1483,8 +1474,8 @@ async def test_act_step_ref_fails_when_the_page_moved_or_the_element_changed(
             ]
         },
     )
-    assert error_of(changed)["code"] == "stale_ref"
-    assert error_of(changed)["step"] == 2 and len(browser.called("click")) == 1
+    assert text_of(changed).startswith("error [stale_ref] at step 2 of 2 (click):")
+    assert len(browser.called("click")) == 1
     # the failure's snapshot renewed the refs, so @1 is now the renamed element
     browser.after_click_url = "https://e.test/next"
     moved = await client.call_tool(
@@ -1496,8 +1487,8 @@ async def test_act_step_ref_fails_when_the_page_moved_or_the_element_changed(
             ]
         },
     )
-    assert error_of(moved)["code"] == "stale_ref" and error_of(moved)["step"] == 2
-    assert "page is now https://e.test/next" in error_of(moved)["message"]
+    assert text_of(moved).startswith("error [stale_ref] at step 2 of 2 (click):")
+    assert "page is now https://e.test/next" in text_of(moved)
     assert len(browser.called("click")) == 2
 
 

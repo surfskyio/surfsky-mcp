@@ -81,10 +81,8 @@ def result(
     )
 
 
-def error_result(
-    exc: BaseException, *, hint: str | None = None, structured: bool = False
-) -> CallToolResult:
-    """A `CDPError` message comes from the page: no structured content unless asked."""
+def error_result(exc: BaseException, *, hint: str | None = None) -> CallToolResult:
+    """A `CDPError` message comes from the page: its result has no structured content."""
     if isinstance(exc, UsageError):
         code, message = "usage", str(exc)
     else:
@@ -108,8 +106,6 @@ def error_result(
     text += f"\nhint: {hint}" if hint else ""
     return CallToolResult(
         content=[TextContent(type="text", text=text)],
-        structured_content={"error": payload}
-        if structured or not isinstance(exc, CDPError)
-        else None,
+        structured_content=None if isinstance(exc, CDPError) else {"error": payload},
         is_error=True,
     )

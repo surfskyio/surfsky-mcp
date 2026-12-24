@@ -1159,9 +1159,12 @@ async def step_failure(
     hint: str | None = None,
 ) -> CallToolResult:
     """The failed step's error with the page as the steps before it left it."""
-    failed = error_result(exc, hint=hint, structured=True)
-    error = (failed.structured_content or {})["error"]
-    error["step"] = index + 1
+    failed = error_result(exc, hint=hint)
+    text = re.sub(
+        r"^error \[(\w+)\]:",
+        rf"error [\1] at step {index + 1} of {len(steps)} ({steps[index].action}):",
+        cast(TextContent, failed.content[0]).text,
+    )
     done = (
         "no step is done"
         if index == 0
@@ -1169,22 +1172,11 @@ async def step_failure(
         if index == 1
         else f"steps 1-{index} are done"
     )
-    head = cast(TextContent, failed.content[0]).text.replace(
-        f"error [{error['code']}]:",
-        f"error [{error['code']}] at step {index + 1} of {len(steps)} ({steps[index].action}):",
-        1,
-    )
-    failed.content = [TextContent(type="text", text=head)]
-    try:
+    with suppress(Exception):
         state = await action_result(live, before, want_snapshot=True)
-    except Exception:
-        return failed
-    text = f"{head}\n{done}; the page is now:\n{cast(TextContent, state.content[0]).text}"
-    return CallToolResult(
-        content=[TextContent(type="text", text=text)],
-        structured_content={"error": error},
-        is_error=True,
-    )
+        text += f"\n{done}; the page is now:\n{cast(TextContent, state.content[0]).text}"
+    # no structured content: a host would show it in place of the page state
+    return CallToolResult(content=[TextContent(type="text", text=text)], is_error=True)
 
 
 @tool("Act on the page", ACTING)
