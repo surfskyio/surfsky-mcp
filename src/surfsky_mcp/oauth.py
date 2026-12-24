@@ -8,6 +8,7 @@ from mcp.server.auth.provider import (
     AccessToken,
     AuthorizationCode,
     AuthorizationParams,
+    AuthorizeError,
     OAuthAuthorizationServerProvider,
     RefreshToken,
     RegistrationError,
@@ -26,6 +27,7 @@ ACCESS_TTL = 3600
 CODE_TTL = 60
 PENDING_TTL = 600
 MAX_PENDING = 10_000
+MAX_PARAM_LENGTH = 2048
 
 
 class Grant(AuthorizationCode):
@@ -84,6 +86,14 @@ class Provider(OAuthAuthorizationServerProvider[Grant, RefreshToken, AccessToken
     async def authorize(
         self, client: OAuthClientInformationFull, params: AuthorizationParams
     ) -> str:
+        # a pending login is stored before anyone has logged in
+        scope = " ".join(params.scopes or [])
+        kept = (params.state, params.resource, params.code_challenge, scope)
+        if any(len(value or "") > MAX_PARAM_LENGTH for value in kept):
+            raise AuthorizeError(
+                "invalid_request",
+                f"state, resource, code_challenge and scope take at most {MAX_PARAM_LENGTH} characters",
+            )
         now = time.time()
         self._pending = {k: v for k, v in self._pending.items() if v[0] > now}
         if len(self._pending) >= MAX_PENDING:

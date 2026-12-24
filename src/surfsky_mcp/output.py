@@ -57,29 +57,28 @@ def truncate(
 
 def result(
     header: dict[str, Any],
-    page: dict[str, Any] | None = None,
+    page: dict[str, Any] | list[dict[str, Any]] | str | None = None,
     *,
     body: str | None = None,
     image: bytes | None = None,
     image_format: str = "png",
 ) -> CallToolResult:
-    """`header` is what the server observed; `page` is page-controlled.
+    """`header` is what the server observed, and all of the structured content.
 
-    Page values are fenced in the text and nested under `page` in the data.
-    `body` replaces the default rendering of `page` inside the fence.
+    `page` is page-controlled: it is rendered inside the fence in the text, with
+    `body` below it, and nowhere else. A host may feed structured content to the
+    model, where there is no fence.
     """
     header = {key: value for key, value in header.items() if value is not None}
     text = render(header)
-    data: dict[str, Any] = dict(header)
     if page is not None:
-        data["page"] = page
-        shown = body if body is not None else render(page)
+        shown = render(page) if body is None else f"{render(page)}\n\n{body}"
         fenced = wrap_untrusted(shown, re.split("[?#]", header.get("url", ""))[0])
         text = f"{text}\n\n{fenced}" if text else fenced
     content: list[ContentBlock] = [TextContent(type="text", text=text)]
     if image is not None:
         content.append(Image(data=image, format=image_format).to_image_content())
-    return CallToolResult(content=content, structured_content=plain(data))
+    return CallToolResult(content=content, structured_content=plain(header))
 
 
 def error_result(exc: BaseException, *, hint: str | None = None) -> CallToolResult:
@@ -92,21 +91,20 @@ def error_result(exc: BaseException, *, hint: str | None = None) -> CallToolResu
     message = sanitize(message)
     if code == "not_found" and hint:
         hint = hint.replace("the CLI cannot reach", "this server cannot reach")
+    payload = {
+        "code": code,
+        "message": message,
+        "hint": hint,
+        "retryable": code in RETRYABLE,
+    }
     if isinstance(exc, CDPError):
         text = f"error [{code}]: (page-controlled message below)\n{wrap_untrusted(message, '')}"
+        del payload["message"]
     else:
         text = f"error [{code}]: {message}"
     text += f"\nhint: {hint}" if hint else ""
-    data = {
-        "error": {
-            "code": code,
-            "message": message,
-            "hint": hint,
-            "retryable": code in RETRYABLE,
-        }
-    }
     return CallToolResult(
         content=[TextContent(type="text", text=text)],
-        structured_content=data,
+        structured_content={"error": payload},
         is_error=True,
     )

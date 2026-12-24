@@ -21,10 +21,7 @@ async def test_live_round_trip():
             "surfsky_scrape",
             {"url": "https://example.com", "formats": ["markdown", "screenshot"]},
         )
-        assert (
-            not scraped.is_error
-            and "Example Domain" in scraped.structured_content["page"]["title"]
-        )
+        assert not scraped.is_error and "title: Example Domain" in scraped.content[0].text
         assert isinstance(scraped.content[1], ImageContent)
 
         started = await client.call_tool("surfsky_session_start", {"idle_timeout": 120})
@@ -50,7 +47,8 @@ async def test_live_round_trip():
             read = await client.call_tool(
                 "surfsky_read", {"session_id": session_id, "format": "text"}
             )
-            assert read.structured_content["page"]["content"]
+            content = read.content[0].text.split("\n\n", 2)[2]
+            assert content.strip() != "</untrusted-page-content>"
         finally:
             stopped = await client.call_tool(
                 "surfsky_session_stop", {"session_id": session_id}

@@ -5,7 +5,7 @@ from collections import OrderedDict
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, cast
 
 import anyio
 from mcp.server.auth.provider import AccessToken
@@ -14,6 +14,7 @@ from surfsky import (
     AuthenticationError,
     Browser,
     ForbiddenError,
+    Page,
     Session,
     SurfskyError,
 )
@@ -32,7 +33,7 @@ MAX_VERIFIED = 10_000
 FREE_CAPTCHAS = ["turnstile", "perimeterx", "datadome"]
 
 
-async def auto_solve(page: Any) -> None:
+async def auto_solve(page: Page) -> None:
     try:
         await page.send("Captcha.autoSolve", {"types": FREE_CAPTCHAS})
     except SurfskyError as exc:
@@ -41,8 +42,11 @@ async def auto_solve(page: Any) -> None:
 
 @dataclass
 class BrowserSession(Attached):
-    """One session this server owns. `browser` and `page` are None until connected."""
+    """One session this server owns. `browser` and `page` are None until connected,
+    which only the registry sees: it connects a session before a tool gets it."""
 
+    browser: Browser = cast(Browser, None)
+    page: Page = cast(Page, None)
     lock: anyio.Lock = field(default_factory=anyio.Lock)
     default: bool = False
     owner: str | None = None
@@ -109,8 +113,6 @@ class SessionRegistry:
         live = BrowserSession(
             record,
             {"last_used": time.time()},
-            None,
-            None,
             default=default,
             owner=owner,
         )
@@ -224,9 +226,7 @@ class SessionRegistry:
         """Stop any session on the account; a registry entry, if any, goes with it."""
         live = self.sessions.get(session_id)
         if live is None:
-            live = BrowserSession(
-                {"internal_uuid": session_id, "idle_timeout": 0}, {}, None, None
-            )
+            live = BrowserSession({"internal_uuid": session_id, "idle_timeout": 0}, {})
         async with live.lock:
             await self._stop(live)
 

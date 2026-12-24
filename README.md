@@ -268,12 +268,16 @@ local server writes only the records of its running sessions under
 `SURFSKY_HOME`; the hosted server writes nothing to disk, takes the token in a
 header and logs accounts by a hash of it.
 
-Page content, snapshots, screenshots and JavaScript results are untrusted. Text
-arrives inside an `<untrusted-page-content>` block with invisible and
-bidirectional characters stripped, and a page cannot close the block early. That
-does not stop every prompt injection: check what an action does before it
-submits a form or spends money. The server's instructions tell the model to stop
-before a payment or final confirmation the user did not ask for.
+Page content, snapshots, screenshots and JavaScript results are untrusted. Their
+text arrives in one place only: inside an `<untrusted-page-content>` block in
+the result's text, with invisible and bidirectional characters stripped, and a
+page cannot close the block early. A result's structured content carries only
+what the server observed (session id, URL, status, flags and counts); the
+message of an error raised by page script stays in the block. The URL is the one
+value outside the block that a page can set. That does not stop every prompt
+injection: check what an action does before it submits a form or spends money.
+The server's instructions tell the model to stop before a payment or final
+confirmation the user did not ask for.
 
 A `profile_uuid` carries real logins. Pass one only when the user gave it.
 

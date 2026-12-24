@@ -365,6 +365,29 @@ async def test_pending_request_expires(hosted, monkeypatch):
         assert (await client.get("/authorize/callback", params=back)).status_code == 400
 
 
+async def test_oversized_login_request_is_refused_and_holds_nothing(hosted, monkeypatch):
+    # with room for one pending login, a stored request would push out the one before it
+    monkeypatch.setattr(oauth, "MAX_PENDING", 1)
+    async with http(hosted.app) as client:
+        client_id, back = await consent(hosted, client)
+        login = {
+            "response_type": "code",
+            "client_id": client_id,
+            "redirect_uri": REDIRECT,
+            "code_challenge": CHALLENGE,
+        }
+        oversized = dict.fromkeys(("state", "resource", "code_challenge"), "x" * 2049)
+        oversized["scope"] = " ".join([oauth.SCOPE] * 257)  # 2,055 characters
+        for name, value in oversized.items():
+            refused = await client.post("/authorize", data=login | {name: value})
+            assert query_of(refused)["error"] == "invalid_request", name
+        assert (await client.get("/authorize/callback", params=back)).status_code == 302
+        at_bound = dict.fromkeys(("state", "resource", "code_challenge"), "x" * 2048)
+        at_bound["scope"] = " ".join([oauth.SCOPE] * 256)  # 2,047 characters
+        reply = await client.post("/authorize", data=login | at_bound)
+    assert reply.headers["location"].startswith("https://app.test/connect?")
+
+
 async def test_authorization_code_works_once_and_needs_the_verifier(hosted):
     async with http(hosted.app) as client:
         client_id, back = await consent(hosted, client)

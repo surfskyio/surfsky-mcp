@@ -4,6 +4,7 @@ import hashlib
 import inspect
 import json
 import random
+import re
 import time
 from collections import Counter
 from collections.abc import Awaitable, Callable
@@ -16,14 +17,14 @@ from mcp.server.auth.middleware.auth_context import get_access_token
 from mcp.server.mcpserver import Context, MCPServer
 from mcp.types import CallToolResult, TextContent, ToolAnnotations
 from pydantic import BaseModel, ConfigDict, Field
-from surfsky import BrowserTimeoutError, SurfskyError
+from surfsky import BrowserTimeoutError, Page, SurfskyError
 from surfsky.types import ScreenshotOptions
 from surfsky_cli import html, snapshot
 from surfsky_cli import session as cli
 from surfsky_cli.commands.scrape import build, with_scheme
 from surfsky_cli.commands.status import cloud_status
 from surfsky_cli.config import Settings
-from surfsky_cli.out import NotFound, render
+from surfsky_cli.out import NotFound
 from surfsky_cli.snapshot import wait_for_load, watch
 
 from . import __version__
@@ -58,6 +59,7 @@ NAVIGATE_BUDGET = 50.0
 REPLY_MARGIN = 8.0
 MIN_CHALLENGE_TIMEOUT = 5.0
 REFOCUS_WAIT = 0.5
+SESSION_ID_PATTERN = "^[A-Za-z0-9_-]+$"
 
 READ_ONLY = ToolAnnotations(
     read_only_hint=True,
@@ -295,7 +297,7 @@ def session_options(
 
 
 async def navigate(
-    page: Any, nav: Awaitable[Any], wait_until: str, before: str
+    page: Page, nav: Awaitable[Any], wait_until: str, before: str
 ) -> str | None:
     """Run a navigation, tolerating a lifecycle event that never arrives."""
     try:
@@ -307,7 +309,7 @@ async def navigate(
     return None
 
 
-async def challenge_note(page: Any, deadline: float) -> str | None:
+async def challenge_note(page: Page, deadline: float) -> str | None:
     left = deadline - anyio.current_time()
     if left - REPLY_MARGIN < MIN_CHALLENGE_TIMEOUT:
         return "challenge_page not checked, no time left in this call"
@@ -516,7 +518,11 @@ async def surfsky_session_stop(
     ctx: Context,
     session_id: Annotated[
         str,
-        Field(description="The session to stop: any session id on the account."),
+        Field(
+            description="The session to stop: any session id on the account.",
+            # schema only: a pydantic pattern refuses the call before the tool, with no error code
+            json_schema_extra={"pattern": SESSION_ID_PATTERN},
+        ),
     ],
 ) -> CallToolResult:
     """Stop a session and its billing. Use it when a task is done, or to clean up a leaked
@@ -524,6 +530,11 @@ async def surfsky_session_stop(
     logins are stored on a normal stop. Stopping the default session is fine: the next
     browser tool call starts a fresh one.
     """
+    if not re.fullmatch(SESSION_ID_PATTERN, session_id):
+        raise UsageError(
+            "session_id is letters, digits, hyphen and underscore, as "
+            "surfsky_session_start and surfsky_session_list return it"
+        )
     try:
         await get_registry(ctx).stop(session_id)
     except Exception as exc:
@@ -600,8 +611,8 @@ def snapshot_result(
     data: dict[str, Any],
     details: bool = False,
 ) -> CallToolResult:
-    """The walker's rows as text only: a host feeds the model a result's structured
-    content when it has one, and a row costs twice as much there.
+    """The walker's rows as text, with no structured content at all: a host feeds
+    the model a result's structured content when it has one.
 
     A ref targets a row, so its selector is left out, and its href too unless
     another row has the same role and name."""
@@ -627,7 +638,7 @@ def snapshot_result(
         lines.append(
             snapshot.render_items({"items": [], "total": 0, "unreachable": unreachable})
         )
-    out = result(header, page, body="\n".join(lines))
+    out = result(header, "\n".join(lines))
     out.structured_content = None
     return out
 
@@ -808,6 +819,7 @@ async def surfsky_read(
         page = live.page
         css = await resolve_target(live, selector) if selector else None
         url = await page.url()
+        found: list[Any]
         if limit:
             found = await page.evaluate(FIRST, css, limit, format == "text")
         elif format == "text":
@@ -818,22 +830,23 @@ async def surfsky_read(
             raise NotFound(f"nothing matches {selector!r}")
 
         def rendered(part: str) -> str:
-            if format == "text":
-                return part
             soup = html.clean(part, main_content=only_main_content)
             if format == "markdown":
                 return html.to_markdown(soup)
             return str(soup) if format == "html" else "\n".join(html.links(soup, url))
 
+        if format != "text":
+            # a large page parses for seconds: in a thread, other calls keep running
+            found = await anyio.to_thread.run_sync(lambda: list(map(rendered, found)))
         extra: dict[str, Any] = {"format": format}
-        if limit:
+        if limit and css:
             extra["matches"] = total = await page.count(css)
             content = "\n\n".join(
-                f"[{index} of {total}]\n{rendered(part).strip()}"
+                f"[{index} of {total}]\n{part.strip()}"
                 for index, part in enumerate(found, 1)
             )
         else:
-            content = rendered(found[0])
+            content = found[0]
         shown, truncated = truncate(
             content, max_chars, hint=f"raise max_chars up to {MAX_CHARS} or pass selector"
         )
@@ -841,8 +854,7 @@ async def surfsky_read(
         if truncated:
             header["truncated"] = True
             header["total_chars"] = len(content)
-        page_data["content"] = shown
-        return result(header, page_data, body=f"title: {page_data['title']}\n\n{shown}")
+        return result(header, page_data, body=shown)
 
 
 @tool("Screenshot", READ_ONLY)
@@ -924,7 +936,6 @@ async def surfsky_evaluate(
         header, page = await page_state(live)
         if truncated:
             header["truncated"] = True
-        page["result"] = shown if truncated else value
         return result(header, page, body=shown)
 
 
@@ -983,7 +994,7 @@ MOVED_FOCUS = (
 )
 
 
-async def insert(page: Any, css: str | None, text: str) -> None:
+async def insert(page: Page, css: str | None, text: str) -> None:
     before = await page.evaluate(FIELD, css, False)
     if before and not before["focused"]:
         raise ValueError(MOVED_FOCUS)
@@ -998,7 +1009,7 @@ async def insert(page: Any, css: str | None, text: str) -> None:
 
 
 async def enter(
-    page: Any,
+    page: Page,
     css: str | None,
     text: str,
     target: str,
@@ -1085,7 +1096,7 @@ class Step(BaseModel):
     delta_y: float | None = None
 
 
-async def select_option(page: Any, css: str, value: str | None, target: str) -> None:
+async def select_option(page: Page, css: str, value: str | None, target: str) -> None:
     try:
         try:
             await page.select_option(css, value)
@@ -1125,7 +1136,7 @@ async def perform(live: BrowserSession, step: Step, timeout: float, later: bool)
             )
             await enter(page, css, step.text or "", target, timeout)
         case "press":
-            await page.keyboard.press(step.key, modifiers=step.modifiers)
+            await page.keyboard.press(step.key or "", modifiers=step.modifiers)
         case "select":
             css = await resolve_target(live, target, later=later)
             await select_option(page, css, step.value, target)
@@ -1343,7 +1354,7 @@ async def surfsky_wait(
         return result(header, page_data)
 
 
-def find_tab(live: BrowserSession, which: str) -> Any:
+def find_tab(live: BrowserSession, which: str) -> Page:
     """A number from the last `list`, or a target id prefix from the live tabs."""
     pages = live.browser.pages
     if which.isdigit() and len(which) <= 2:
@@ -1402,11 +1413,7 @@ async def surfsky_tab(
                     }
                 )
             live.state["tabs"] = [page.target_id for page in browser.pages]
-            return result(
-                {"session_id": live.id, "count": len(rows)},
-                {"tabs": rows},
-                body=render(rows),
-            )
+            return result({"session_id": live.id, "count": len(rows)}, rows)
         if action == "new":
             page = await browser.new_page()
             await auto_solve(page)
@@ -1543,7 +1550,9 @@ async def surfsky_scrape(
                 if "screenshot" in wanted
                 else None
             )
-        built = build(data, text_formats, main_content=only_main_content)
+        built = await anyio.to_thread.run_sync(
+            lambda: build(data, text_formats, main_content=only_main_content)
+        )
         served_by = None
     header: dict[str, Any] = {
         "url": built.get("url"),
@@ -1559,11 +1568,10 @@ async def surfsky_scrape(
             continue
         content = "\n".join(built[name]) if name == "links" else built[name]
         shown, truncated = truncate(content, max_chars)
-        page[name] = shown
         if truncated:
             cut.append(name)
         parts.append(shown if len(text_formats) == 1 else f"## {name}\n{shown}")
     if cut:
         header["truncated"] = cut
-    body = f"title: {page['title']}\n\n" + "\n\n".join(parts)
+    body = "\n\n".join(parts)
     return result(header, page, body=body, image=image, image_format="jpeg")

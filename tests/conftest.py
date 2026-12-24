@@ -1,9 +1,18 @@
 import asyncio
+import inspect
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
 
 import pytest
-from surfsky import Browser, CDPError, Inspector, NotFoundError, ServerError, Session
+from surfsky import (
+    Browser,
+    CDPError,
+    Inspector,
+    NotFoundError,
+    Page,
+    ServerError,
+    Session,
+)
 from surfsky.browser.actions import Keyboard, Mouse
 from surfsky.types import ChallengeResult, ScrapeResult
 
@@ -29,15 +38,17 @@ def anyio_backend():
 
 
 class Recorder:
-    def __init__(self):
+    """Records a call to any coroutine method of its SDK class."""
+
+    def __init__(self, sdk_class):
         self.calls = []
+        self._sdk_class = sdk_class
 
     def __getattr__(self, name):
-        if name.startswith("_"):
+        if name.startswith("_") or not inspect.iscoroutinefunction(
+            getattr(self._sdk_class, name, None)
+        ):
             raise AttributeError(name)
-        assert (
-            hasattr(Browser, name) or hasattr(Keyboard, name) or hasattr(Mouse, name)
-        ), name
 
         async def method(*args, **kwargs):
             self.calls.append((name, args, kwargs))
@@ -63,7 +74,7 @@ class FakeCDP:
 
 class FakeKeyboard(Recorder):
     def __init__(self, page):
-        super().__init__()
+        super().__init__(Keyboard)
         self._page = page
 
     async def type(self, text):
@@ -72,8 +83,8 @@ class FakeKeyboard(Recorder):
 
 
 class FakePage(Recorder):
-    def __init__(self, target_id="T1", url="about:blank", title=""):
-        super().__init__()
+    def __init__(self, target_id="T1", url="about:blank", title="", sdk_class=Page):
+        super().__init__(sdk_class)
         self.target_id = target_id
         self.closed = False
         self._url = url
@@ -87,7 +98,7 @@ class FakePage(Recorder):
         self.commit_delay = None
         self.cdp = FakeCDP()
         self.keyboard = FakeKeyboard(self)
-        self.mouse = Recorder()
+        self.mouse = Recorder(Mouse)
         self.fill_gate = None
         self.field = {"editable": True, "value": "", "focused": True}
         self.focus_steals = 0
@@ -220,7 +231,7 @@ class FakePage(Recorder):
 
 class FakeBrowser(FakePage):
     def __init__(self, session, **kwargs):
-        super().__init__(target_id="T1")
+        super().__init__(target_id="T1", sdk_class=Browser)
         self.session = session
         self.kwargs = kwargs
         self.pages = [self]
@@ -228,6 +239,7 @@ class FakeBrowser(FakePage):
         self.on_dialog = None
         self.connect_error = None
         self.connect_gate = None
+        self.stopped = False
 
     async def connect(self):
         if self.connect_gate is not None:
@@ -307,7 +319,7 @@ class FakeClient:
         self.profiles = FakeProfiles()
         self.base_url = "https://api.test"
         self.closed = False
-        self.browsers = []
+        self.opened_browsers = []
         self.scrapes = []
         self.challenge = None
         self.proxy = None
@@ -349,7 +361,7 @@ class FakeClient:
     async def browser(self, **kwargs):
         browser = FakeBrowser(None, **kwargs)
         browser.connected = True
-        self.browsers.append(browser)
+        self.opened_browsers.append(browser)
         yield browser
         browser.stopped = True
 

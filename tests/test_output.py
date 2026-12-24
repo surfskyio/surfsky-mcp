@@ -47,7 +47,6 @@ def test_result_keeps_page_strings_out_of_header():
         "session_id": "S1",
         "url": "https://e.test/",
         "status": 200,
-        "page": {"title": "Evil <b>"},  # the page url is `url`, said once
     }
     assert out.is_error is False
 
@@ -55,12 +54,13 @@ def test_result_keeps_page_strings_out_of_header():
 def test_result_with_body_and_image():
     out = result(
         {"url": "u"},
-        {"title": "t", "content": "body text"},
+        {"title": "t"},
         body="body text",
         image=b"\x89PNG",
         image_format="png",
     )
-    assert "body text" in out.content[0].text
+    assert "\ntitle: t\n\nbody text\n</untrusted" in out.content[0].text
+    assert out.structured_content == {"url": "u"}
     assert isinstance(out.content[1], ImageContent)
     assert out.content[1].mime_type == "image/png"
 
@@ -112,7 +112,7 @@ def test_error_result_sanitizes_and_fences_cdp_error_text():
     assert "&lt;/untrusted-page-content>" in text
     assert "<untrusted-page-content" in text
     assert out.structured_content["error"]["code"] == "browser"
-    assert "​" not in out.structured_content["error"]["message"]
+    assert "message" not in out.structured_content["error"]
 
 
 def test_error_result_rewrites_cli_wording_in_not_found_hint():

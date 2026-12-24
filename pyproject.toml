@@ -24,8 +24,8 @@ classifiers = [
     "Programming Language :: Python :: 3.14",
 ]
 dependencies = [
-    "mcp>=2.2,<3",
-    "surfsky>=0.1.5,<0.2",
+    "mcp>=2.2,<2.5",
+    "surfsky==0.1.5",
     "surfsky-cli==0.0.20",
     "anyio>=4.4",
     "httpx2>=2.5",
