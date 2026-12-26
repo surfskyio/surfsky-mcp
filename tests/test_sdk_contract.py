@@ -9,6 +9,9 @@ from surfsky.browser.cdp import CDPClient
 from surfsky.resources.profiles import AsyncProfiles
 
 from surfsky_mcp import sessions
+from surfsky_mcp.actionability import CHECK_TARGET, CLICK_MISSED
+from surfsky_mcp.popups import FIND_BANNER
+from surfsky_mcp.tools import DIGEST
 from tests.conftest import (
     HTML,
     WALK,
@@ -27,6 +30,8 @@ SESSION = Session(internal_uuid="S1", ws_url="wss://api.test/proxy/S1")
 
 RECORDER_TEST_ONLY = {"calls", "called"}
 PAGE_TEST_ONLY = RECORDER_TEST_ONLY | {
+    "banners",
+    "targets",
     "walk",
     "evaluate_result",
     "counts",
@@ -57,6 +62,7 @@ CLIENT_TEST_ONLY = {
     "challenge",
     "proxy",
     "status",
+    "content_type",
 }
 PROFILES_TEST_ONLY = {"active", "started", "stopped", "fail_stop", "stop_gate"}
 
@@ -181,6 +187,14 @@ class ScriptedCDP:
                 return {"challenge": "none", "status": "not_detected"}
             case "Page.createIsolatedWorld":
                 return {"executionContextId": 1}
+            case "Runtime.evaluate" if FIND_BANNER in params["expression"]:
+                return {"result": {"value": None}}
+            case "Runtime.evaluate" if CHECK_TARGET in params["expression"]:
+                return {"result": {"value": {"state": "ready"}}}
+            case "Runtime.evaluate" if CLICK_MISSED in params["expression"]:
+                return {"result": {}}
+            case "Runtime.evaluate" if DIGEST in params["expression"]:
+                return {"result": {"value": [0, 0]}}
             case "Runtime.evaluate":
                 status = "responseStatus" in params["expression"]
                 return {"result": {"value": 200 if status else copy.deepcopy(WALK)}}
@@ -208,8 +222,8 @@ async def test_navigate_returns_the_page_the_sdk_browser_loaded(client, cdp):
 async def test_act_clicks_a_ref_through_the_sdk_browser(client, cdp):
     await client.call_tool("surfsky_navigate", {"url": "https://e.test/"})
     result = await client.call_tool("surfsky_act", {"action": "click", "target": "@1"})
-    click = ("Human.click", {"selector": "a.first", "timeout": 10.0}, "sess-T1")
-    assert click in cdp.commands
+    clicks = [sent for method, sent, _ in cdp.commands if method == "Human.click"]
+    assert [sent["selector"] for sent in clicks] == ["a.first"]
     text = text_of(result)
     assert "url: https://e.test/x\n" in text and "navigated: true" in text
     assert "changed: true" in text and '[@1] link "x"' in text

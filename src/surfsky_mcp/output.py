@@ -15,16 +15,24 @@ CLOSE_TAG = re.compile(rf"</\s*{FENCE}", re.IGNORECASE)
 
 HINTS = {
     "stale_ref": "call surfsky_snapshot and pick the target again",
-    "no_session": "surfsky_session_start starts a session; surfsky_session_list shows the account's",
+    "no_session": "pass the session_id that surfsky_session_start gave you: your session goes on; start one only if you have none",
     "session_gone": "call surfsky_session_start; page state is lost",
     "auth": "ask the user to set SURFSKY_API_TOKEN and SURFSKY_API_BASE_URL in this MCP server's environment (values at app.surfsky.io)",
-    "plan_full": "wait, or stop a session (surfsky_session_list, surfsky_session_stop); do not retry in a loop",
+    "plan_full": "stop a session you no longer need, or wait; do not retry in a loop, nor stop a session you did not start",
     "quota": "the plan's traffic or session quota is used up; stop and report it, do not retry",
     "insufficient_balance": "the account balance is empty: top up in the dashboard",
     "plan_limit": "not available on this plan: see the plans page in the dashboard",
     "rate_limit": "wait a few seconds, then retry once",
     "timeout": "retry with a longer timeout, or wait_until 'domcontentloaded' and then wait for the element you need",
 }
+# residential and mobile exits reset connections to some sites
+UNREACHABLE = re.compile(
+    r"Site can't be reached|net::ERR_(CONNECTION_(RESET|CLOSED)|TUNNEL_CONNECTION_FAILED)"
+)
+UNREACHABLE_HINT = (
+    "the proxy may not let this site through, as with many government sites: "
+    "try proxy='datacenter' once, then tell the user"
+)
 
 
 class UsageError(ValueError):
@@ -88,6 +96,8 @@ def error_result(exc: BaseException, *, hint: str | None = None) -> CallToolResu
     else:
         error = classify(exc)
         code, message = error.code, error.message
+        if UNREACHABLE.search(message):
+            hint = UNREACHABLE_HINT
         hint = hint or HINTS.get(code, error.hint)
     message = sanitize(message)
     if code == "not_found" and hint:

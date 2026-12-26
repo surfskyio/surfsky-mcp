@@ -40,6 +40,10 @@ async def auto_solve(page: Page) -> None:
         logger.warning(f"captchas are not solved on this page: {exc}")
 
 
+def join_notes(*notes: str | None) -> str | None:
+    return "; ".join(filter(None, notes)) or None
+
+
 @dataclass
 class BrowserSession(Attached):
     """One session this server owns. `browser` and `page` are None until connected."""
@@ -50,10 +54,14 @@ class BrowserSession(Attached):
     default: bool = False
     owner: str | None = None
     last_used: float = field(default_factory=time.time)
-    snapshot_hash: str | None = None
     stop_failed: bool = False
     note: str | None = None
     solving: int = 0
+    refuse_cookies: bool = True
+
+    def add_note(self, note: str | None) -> None:
+        if note and note not in (self.note or ""):
+            self.note = join_notes(self.note, note)
 
     @property
     def id(self) -> str:
@@ -86,10 +94,7 @@ class SessionRegistry:
         return self._client
 
     def current_for(self, connection: str | None) -> str | None:
-        if connection:
-            return self.current.get(connection)
-        unowned = [live.id for live in self.sessions.values() if live.owner is None]
-        return unowned[0] if self.hosted and len(unowned) == 1 else None
+        return self.current.get(connection) if connection else None
 
     async def start(
         self,
@@ -99,6 +104,7 @@ class SessionRegistry:
         profile_uuid: str | None = None,
         idle_timeout: int | None = None,
         dialogs: str = "dismiss",
+        refuse_cookies: bool = True,
         **options: Any,
     ) -> BrowserSession:
         record = await cli.start(
@@ -114,6 +120,7 @@ class SessionRegistry:
             {"last_used": time.time()},
             default=default,
             owner=owner,
+            refuse_cookies=refuse_cookies,
         )
         self.sessions[live.id] = live
         if owner:
@@ -146,9 +153,7 @@ class SessionRegistry:
             live.solving = max(0, live.solving - 1)
             outcome = "solved" if event.get("status") == "success" else "not solved"
             kind = f" ({event['type']})" if event.get("type") else ""
-            note = f"page_captcha met, {outcome}{kind}"
-            if note not in (live.note or ""):
-                live.note = f"{live.note}; {note}" if live.note else note
+            live.add_note(f"page_captcha met, {outcome}{kind}")
 
         browser.cdp.on("Captcha.solveStarted", started)
         browser.cdp.on("Captcha.solveCompleted", report)
@@ -171,6 +176,9 @@ class SessionRegistry:
         async with live.lock:
             live.last_used = time.time()
             await self._ensure_connected(live)
+            if len(live.browser.pages) > 1:  # a tab an action opened hides the one in use
+                with suppress(SurfskyError):
+                    await live.page.bring_to_front()
             yield live
             live.last_used = time.time()
 

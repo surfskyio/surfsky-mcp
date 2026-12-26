@@ -126,3 +126,12 @@ def test_result_says_the_full_url_once_and_fences_under_its_path():
     text = result({"url": url}, {"title": "t"}).content[0].text
     assert text.count(url) == 1 and text.startswith(f"url: {url}\n")
     assert '<untrusted-page-content source="https://e.test/search">' in text
+
+
+def test_a_site_the_proxy_does_not_reach_names_the_way_out():
+    for exc in (
+        BadRequestError("Site can't be reached", status_code=400),
+        CDPError("navigation to https://a.gov/ failed: net::ERR_CONNECTION_RESET"),
+    ):
+        text = output.error_result(exc).content[0].text
+        assert "proxy='datacenter'" in text.split("\nhint: ")[1]

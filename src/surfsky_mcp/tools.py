@@ -1,15 +1,16 @@
 import base64
 import functools
-import hashlib
 import inspect
 import json
+import math
 import random
 import re
 import time
 from collections import Counter
 from collections.abc import Awaitable, Callable
 from contextlib import AbstractAsyncContextManager, suppress
-from typing import Annotated, Any, Literal, cast
+from functools import partial
+from typing import Annotated, Any, Literal, NamedTuple, cast
 
 import anyio
 import click
@@ -27,7 +28,7 @@ from surfsky_cli.config import Settings
 from surfsky_cli.out import NotFound
 from surfsky_cli.snapshot import wait_for_load, watch
 
-from . import __version__
+from . import __version__, actionability, popups
 from .output import (
     DEFAULT_MAX_CHARS,
     MAX_CHARS,
@@ -43,22 +44,29 @@ from .sessions import (
     Hosted,
     SessionRegistry,
     auto_solve,
+    join_notes,
 )
 
 ACTION_LIMIT = 80
 EVALUATE_MAX_CHARS = 30_000
+MAX_IMAGE_SIDE = 8_000  # the Claude API refuses a larger image
+CAPTURE_TIMEOUT = 40.0
 MAX_STEPS = 20
 STEPS_TIMEOUT = 45.0
 MAX_TYPED = 50
 INSERT_WAIT = 1.0
-TEXT_WAIT = 3.0
 ELEMENT_TIMEOUT = 10.0
 MAX_ELEMENT_TIMEOUT = 30.0
 NAV_TIMEOUT = 30.0
 NAVIGATE_BUDGET = 50.0
+POPUP_TIMEOUT = 10.0
 REPLY_MARGIN = 8.0
 MIN_CHALLENGE_TIMEOUT = 5.0
 REFOCUS_WAIT = 0.5
+READY_POLL = 0.2
+UNCHANGED_WAIT = 0.3
+FIRST_CHANGE_WAIT = 0.6
+SETTLE_TIMEOUT = 1.2
 SESSION_ID_PATTERN = "^[A-Za-z0-9_-]+$"
 
 READ_ONLY = ToolAnnotations(
@@ -83,7 +91,7 @@ DESTRUCTIVE_IDEMPOTENT = ToolAnnotations(
 
 SessionId = Annotated[
     str | None,
-    Field(description="Session from surfsky_session_start; omit for the current one."),
+    Field(description="Id surfsky_session_start returned: wait for it first."),
 ]
 Target = Annotated[
     str | None,
@@ -222,7 +230,7 @@ def slim(node: Any, defs: dict[str, Any]) -> Any:
     return kept
 
 
-def register(server: MCPServer) -> None:
+def register(server: MCPServer, hosted: bool = False) -> None:
     for name, run, title, annotations, meta in TOOLS:
         server.tool(
             name=name,
@@ -233,7 +241,16 @@ def register(server: MCPServer) -> None:
         )(run)
         listed = server._tool_manager.get_tool(name)
         assert listed is not None
-        listed.parameters = slim(listed.parameters, listed.parameters.get("$defs", {}))
+        schema = slim(listed.parameters, listed.parameters.get("$defs", {}))
+        required = schema.get("required", [])
+        if (
+            hosted
+            and "session_id" in schema["properties"]
+            and "session_id" not in required
+        ):
+            # agents leave out an optional argument
+            schema["required"] = [*required, "session_id"]
+        listed.parameters = schema
 
         class Arguments(listed.fn_metadata.arg_model):  # ty: ignore[unsupported-base]
             model_config = ConfigDict(extra="allow")
@@ -337,6 +354,12 @@ async def challenge_note(page: Page, deadline: float) -> str | None:
     return note
 
 
+def pdf_note(content_type: str | None) -> str | None:
+    if content_type == "application/pdf":
+        return "the page is a PDF; its text is not returned"
+    return None
+
+
 async def solve_captcha(live: BrowserSession, until: float) -> None:
     note = None
     with anyio.move_on_after(until - anyio.current_time()) as scope:
@@ -356,8 +379,28 @@ async def solve_captcha(live: BrowserSession, until: float) -> None:
     if scope.cancelled_caught:
         note = "a captcha is still being solved: call surfsky_wait"
     live.solving = 0
-    if note and note not in (live.note or ""):
-        live.note = f"{live.note}; {note}" if live.note else note
+    live.add_note(note)
+
+
+async def close_cookie_banner(
+    live: BrowserSession, deadline: float = math.inf, over_target: bool = False
+) -> popups.PopupResult | None:
+    end = anyio.current_time() + POPUP_TIMEOUT
+    if not live.refuse_cookies or (deadline < end and not over_target):
+        return None
+    closing = popups.refuse_cookies(live.page, min(deadline, end), over_target)
+    return await add_popup_note(live, "cookie_banner", closing)
+
+
+async def add_popup_note(
+    live: BrowserSession, kind: str, closing: Awaitable[popups.PopupResult | None]
+) -> popups.PopupResult | None:
+    outcome = None
+    with suppress(SurfskyError):
+        outcome = await closing
+    if outcome:
+        live.add_note(f"{kind} met, {outcome.note}")
+    return outcome
 
 
 async def page_state(
@@ -442,6 +485,10 @@ async def surfsky_session_start(
             "Answered dialogs are reported in the next result."
         ),
     ] = "dismiss",
+    refuse_cookies: Annotated[
+        bool,
+        Field(description="False keeps cookie banners open."),
+    ] = True,
     url: Annotated[
         str | None,
         Field(
@@ -480,11 +527,13 @@ async def surfsky_session_start(
             )
         options["url"] = with_scheme(url)
     registry = get_registry(ctx)
+    deadline = anyio.current_time() + NAVIGATE_BUDGET
     live = await registry.start(
         owner=connection_id(ctx) if registry.hosted else None,
         profile_uuid=profile_uuid,
         idle_timeout=idle_timeout,
         dialogs=dialogs,
+        refuse_cookies=refuse_cookies,
         **options,
     )
     urls = cli.urls(live.session)
@@ -497,7 +546,10 @@ async def surfsky_session_start(
         solved = "solved" if challenge["solved"] else "not solved"
         note = f"{challenge['kind']} met, {solved}; {note}"
     if opened:
-        note = f"the page is open: call surfsky_snapshot; {note}"
+        async with live.lock:
+            await close_cookie_banner(live, deadline - REPLY_MARGIN)
+        note = join_notes("the page is open: call surfsky_snapshot", live.note, note)
+        live.note = None
     return result(
         {
             "session_id": live.id,
@@ -519,16 +571,16 @@ async def surfsky_session_stop(
     session_id: Annotated[
         str,
         Field(
-            description="The session to stop: any session id on the account.",
+            description="The session to stop.",
             # schema only: an enforced pattern fails before the tool, with no error code
             json_schema_extra={"pattern": SESSION_ID_PATTERN},
         ),
     ],
 ) -> CallToolResult:
-    """Stop a session and its billing. Use it when a task is done, or to clean up a leaked
-    session found with surfsky_session_list. Safe to repeat. A saved profile's cookies and
-    logins are stored on a normal stop. Stopping the default session is fine: the next
-    browser tool call starts a fresh one.
+    """Stop a session you started, and its billing, when the task is done; one you did not
+    start only when the user asks. Safe to repeat. A saved profile's cookies and logins
+    are stored on a normal stop. Stopping the default session is fine: the next browser
+    tool call starts a fresh one.
     """
     if not re.fullmatch(SESSION_ID_PATTERN, session_id):
         raise UsageError(
@@ -548,27 +600,31 @@ async def surfsky_session_stop(
 @tool("List sessions", READ_ONLY)
 async def surfsky_session_list(ctx: Context) -> CallToolResult:
     """List the account's running sessions: session_id, profile_uuid, started_at,
-    active_seconds, whether this server started it (owned) and whether it is this
-    server's default. Use it to find leaked sessions to stop.
+    active_seconds, whether you started it (owned, null if unknown) and whether it is this
+    server's default. Others may be in use by someone else: do not stop them.
     """
     reg = get_registry(ctx)
+    connection = connection_id(ctx) if reg.hosted else None
     active = await reg.client().profiles.list_active()
     alive = {item.internal_uuid for item in active}
     for live in list(reg.sessions.values()):
         if live.id not in alive and not live.lock.locked():
             reg.remove(live)
-    rows = [
-        {
-            "session_id": item.internal_uuid,
-            "profile_uuid": None if item.one_time else item.profile_uuid,
-            "started_at": item.started_at,
-            "active_seconds": item.active_seconds,
-            "owned": item.internal_uuid in reg.sessions,
-            "default": item.internal_uuid in reg.sessions
-            and reg.sessions[item.internal_uuid].default,
-        }
-        for item in active
-    ]
+    rows = []
+    for item in active:
+        live = reg.sessions.get(item.internal_uuid)
+        rows.append(
+            {
+                "session_id": item.internal_uuid,
+                "profile_uuid": None if item.one_time else item.profile_uuid,
+                "started_at": item.started_at,
+                "active_seconds": item.active_seconds,
+                "owned": None
+                if reg.hosted and connection is None
+                else live is not None and live.owner == connection,
+                "default": live is not None and live.default,
+            }
+        )
     return result({"count": len(rows), "sessions": rows})
 
 
@@ -597,12 +653,6 @@ def save_refs(
             for item in data["items"]
         },
     }
-
-
-def snapshot_digest(url: str, data: dict[str, Any]) -> str:
-    return hashlib.sha1(
-        json.dumps([url, data["total"], data["items"]], sort_keys=True).encode()
-    ).hexdigest()
 
 
 def snapshot_result(
@@ -638,38 +688,105 @@ def snapshot_result(
     return result(header, "\n".join(lines))
 
 
+DIGEST = r"""() => {
+  const hash = shown => {
+    let sum = 0;
+    for (const char of JSON.stringify(shown)) sum = sum * 31 + char.codePointAt(0) | 0;
+    return sum;
+  };
+  const controls = [], values = [];
+  for (const el of document.querySelectorAll('a, button, input, select, textarea, summary, [role],'
+      + ' [contenteditable], h1, h2, h3, h4, h5, h6')) {
+    const box = el.getBoundingClientRect();
+    if (!box.width || !box.height || getComputedStyle(el).visibility === 'hidden') continue;
+    controls.push([(el.ariaLabel || el.innerText || '').slice(0, 100), el.disabled]);
+    values.push([el.value, el.checked, el.ariaChecked, el.ariaPressed, el.ariaSelected, el.ariaExpanded]);
+  }
+  return [hash([location.href, controls]), hash([values, document.body?.innerText])];
+}"""
+
+
+class PageDigest(NamedTuple):
+    tabs: list[str]
+    controls: int | None = None
+    content: int | None = None
+    dialogs: int = 0
+
+
+async def page_digest(live: BrowserSession) -> PageDigest:
+    tabs = [page.target_id for page in live.browser.pages]
+    # Chrome holds a script while a navigation waits for its response
+    with anyio.move_on_after(SETTLE_TIMEOUT), suppress(SurfskyError):
+        shown = await live.page.evaluate(DIGEST)
+        return PageDigest(tabs, *shown, dialogs=len(live.dialogs))
+    return PageDigest(tabs, dialogs=len(live.dialogs))
+
+
+def new_tabs(before: PageDigest, tabs: list[str]) -> list[str]:
+    return [tab for tab in tabs if tab not in before.tabs]
+
+
+async def settle(
+    live: BrowserSession, before: PageDigest, want_snapshot: bool
+) -> tuple[dict[str, Any] | None, PageDigest]:
+    """The page once it stands still. Text is not waited on: a clock in it never stops."""
+    start = anyio.current_time()
+    now = await page_digest(live)
+    changed_at = anyio.current_time()
+    while True:
+        seen, data, at = now[:2], None, anyio.current_time()
+        wait = FIRST_CHANGE_WAIT if seen == before[:2] else UNCHANGED_WAIT
+        due = at - changed_at >= wait or at - start >= SETTLE_TIMEOUT
+        only_opened_tab = new_tabs(before, now.tabs) and now.controls == before.controls
+        if due and want_snapshot and not only_opened_tab:
+            data = await snapshot.after_action(live.page, limit=ACTION_LIMIT)
+        else:
+            await wait_for_load(live.page)
+        now, at = await page_digest(live), anyio.current_time()
+        if due and (now[:2] == seen or at - start >= SETTLE_TIMEOUT):
+            return data, now
+        if now[:2] != seen:
+            changed_at = at
+
+
 async def action_result(
     live: BrowserSession,
     before: str,
     *,
     want_snapshot: bool,
     status: bool = False,
-    action: bool = False,
+    baseline: PageDigest | None = None,
+    before_input: PageDigest | None = None,
     **extra: Any,
 ) -> CallToolResult:
-    """Settle, then report where the page is; with a snapshot, refresh refs and `changed`."""
-    data = None
-    if want_snapshot:
+    """Settle, then report where the page is; with a snapshot, refresh refs."""
+    data = now = None
+    if before_input:
+        data, now = await settle(live, before_input, want_snapshot)
+    elif want_snapshot:
         data = await snapshot.after_action(live.page, limit=ACTION_LIMIT)
-    elif action:
-        await wait_for_load(live.page)
-    if data and (note := data.pop("note", None)):
-        live.note = f"{live.note}; {note}" if live.note else note
+    if data:
+        live.add_note(data.pop("note", None))
     header, page = await page_state(live, **extra)
     header["navigated"] = header["url"] != before
     if status:
         header["status"] = await live.page.status()
+    if now:
+        header["changed"] = header["navigated"] or now != baseline
+        if not header["changed"]:
+            header["hint"] = (
+                "nothing observable changed; take a fresh snapshot or wait before repeating the action"
+            )
+    tabs = [page.target_id for page in live.browser.pages]
+    if baseline and (opened := new_tabs(baseline, tabs)):
+        header["new_tab"] = ", ".join(tab[:8] for tab in opened)
+        header["hint"] = (
+            "the action opened another tab: surfsky_tab switch to new_tab shows it"
+        )
+        if data is None:
+            header["hint"] += ", surfsky_snapshot lists this one"
     if data is not None:
         save_refs(live, header["url"], data)
-        new = snapshot_digest(header["url"], data)
-        changed = header["navigated"] or new != live.snapshot_hash
-        live.snapshot_hash = new
-        if action:
-            header["changed"] = changed
-            if not changed:
-                header["hint"] = (
-                    "nothing observable changed; take a fresh snapshot or wait before repeating the action"
-                )
         return snapshot_result(header, page, data)
     return result(header, page)
 
@@ -721,11 +838,12 @@ async def surfsky_navigate(
         for note in (
             await navigate(page, nav, wait_until, before),
             await challenge_note(page, deadline),
+            pdf_note(await page.evaluate("document.contentType")),
         ):
-            if note:
-                live.note = f"{live.note}; {note}" if live.note else note
+            live.add_note(note)
         watch(page)
         await solve_captcha(live, deadline - REPLY_MARGIN)
+        await close_cookie_banner(live, deadline - REPLY_MARGIN)
         return await action_result(live, before, want_snapshot=snapshot, status=True)
 
 
@@ -770,7 +888,6 @@ async def surfsky_snapshot(
         )
         header, page = await page_state(live)
         save_refs(live, header["url"], data, merge=True)
-        live.snapshot_hash = snapshot_digest(header["url"], data)
         return snapshot_result(header, page, data, details)
 
 
@@ -812,7 +929,7 @@ async def surfsky_read(
         raise UsageError("limit needs selector")
     async with acquire(ctx, session_id) as live:
         page = live.page
-        css = await resolve_target(live, selector) if selector else None
+        css = await resolve_selector(live, selector) if selector else None
         url = await page.url()
         found: list[Any]
         if limit:
@@ -822,7 +939,11 @@ async def surfsky_read(
         else:
             found = [await page.outer_html(css) if css else await page.content()]
         if not found or found[0] is None:
-            raise NotFound(f"nothing matches {selector!r}")
+            raise NotFound(
+                f"nothing matches {selector!r}"
+                if selector
+                else "the page has no body yet: wait for the text you need, then read again"
+            )
 
         def rendered(part: str) -> str:
             soup = html.clean(part, main_content=only_main_content)
@@ -845,11 +966,45 @@ async def surfsky_read(
         shown, truncated = truncate(
             content, max_chars, hint=f"raise max_chars up to {MAX_CHARS} or pass selector"
         )
+        live.add_note(pdf_note(await page.evaluate("document.contentType")))
         header, page_data = await page_state(live, **extra)
         if truncated:
             header["truncated"] = True
             header["total_chars"] = len(content)
         return result(header, page_data, body=shown)
+
+
+async def capture_area(
+    page: Page, css: str | None
+) -> tuple[dict[str, float], dict[str, Any], bool]:
+    """The clip of an element or the page, cut to the limit of an image."""
+    try:
+        clip = await page._clip(css) if css else None
+    except ValueError as exc:
+        raise NotFound(str(exc)) from exc
+    metrics = await page.send("Page.getLayoutMetrics")
+    view, content = metrics["cssLayoutViewport"], metrics["cssContentSize"]
+    # Chrome draws in device pixels; this scale makes the image one per CSS pixel
+    scale = content["height"] / metrics["contentSize"]["height"]
+    clip = clip or {
+        "x": 0,
+        "y": 0,
+        "width": view["clientWidth"],
+        "height": content["height"],
+        "scale": scale,
+    }
+    width, height = clip["width"], clip["height"]
+    if max(width, height) / scale > MAX_IMAGE_SIDE:
+        clip["scale"] = scale
+    clip["width"], clip["height"] = (
+        min(side, MAX_IMAGE_SIDE) for side in (width, height)
+    )
+    cut: dict[str, Any] = {}
+    if max(width, height) > MAX_IMAGE_SIDE:
+        size = f"{round(width)} x {round(height)}"
+        what = {"element_size": size} if css else {"page_height": round(height)}
+        cut = {"truncated": True, **what}
+    return clip, cut, width > view["clientWidth"] or height > view["clientHeight"]
 
 
 @tool("Screenshot", READ_ONLY)
@@ -859,13 +1014,13 @@ async def surfsky_screenshot(
     full_page: Annotated[
         bool,
         Field(
-            description="Capture the whole scrollable page as PNG instead of the viewport."
+            description=f"Capture the whole page, cut at {MAX_IMAGE_SIDE} px, instead of the viewport."
         ),
     ] = False,
     selector: Target = None,
 ) -> CallToolResult:
-    """Capture the active tab as an image: the viewport as JPEG, or PNG for the full page
-    or one element (selector). Take one only when the user asks for an image or the
+    """Capture the active tab as an image: the viewport or full page as JPEG, or one
+    element (selector) as PNG. Take one only when the user asks for an image or the
     answer depends on how the page looks: a layout, a chart, or a captcha or canvas the
     text tools cannot read. Not to check that an action worked: its result already
     carries the page state. For what can be clicked use surfsky_snapshot; for content,
@@ -873,18 +1028,27 @@ async def surfsky_screenshot(
     """
     async with acquire(ctx, session_id) as live:
         await live.page.bring_to_front()  # a hidden tab's capture hangs
-        css = await resolve_target(live, selector) if selector else None
-        fmt: Literal["png", "jpeg"] = "png" if (css or full_page) else "jpeg"
-        try:
-            data = await live.page.screenshot(
-                selector=css,
-                full_page=full_page,
-                format=fmt,
-                quality=60 if fmt == "jpeg" else None,
-            )
-        except ValueError as exc:
-            raise NotFound(str(exc)) from exc
-        header, page = await page_state(live, bytes=len(data), format=fmt)
+        css = await resolve_selector(live, selector) if selector else None
+        fmt: Literal["png", "jpeg"] = "png" if css else "jpeg"
+        cut: dict[str, Any] = {}
+        if css or full_page:
+            clip, cut, beyond = await capture_area(live.page, css)
+            options = {"format": fmt, "clip": clip, "captureBeyondViewport": beyond}
+            if not css:
+                options["quality"] = 60
+            try:
+                with anyio.fail_after(CAPTURE_TIMEOUT):
+                    shot = await live.page.send("Page.captureScreenshot", options)
+            except TimeoutError:
+                raise ValueError(
+                    f"the {'element' if css else 'full page'} was not drawn within "
+                    f"{CAPTURE_TIMEOUT:g} s: scroll and capture the viewport"
+                    f"{'' if css else ', or pass selector'}"
+                ) from None
+            data = base64.b64decode(shot["data"])
+        else:
+            data = await live.page.screenshot(format=fmt, quality=60)
+        header, page = await page_state(live, bytes=len(data), format=fmt, **cut)
         return result(header, page, image=data, image_format=fmt)
 
 
@@ -944,28 +1108,25 @@ def require(value: str | None, action: str, name: str) -> str:
     return value
 
 
-async def resolve_target(
-    live: BrowserSession, target: str, *, later: bool = False
-) -> str:
-    """`later` marks a step after the first: its text= target may still be rendering."""
+async def resolve_target(live: BrowserSession, target: str) -> str:
+    """A CSS selector for `target`."""
     try:
-        if later and target.startswith("text="):
-            # what the previous step brought up (a dropdown, a dialog) may still be rendering
-            with anyio.move_on_after(TEXT_WAIT):
-                while True:
-                    try:
-                        return await cli.resolve_target(live, target)
-                    except NotFound:
-                        await anyio.sleep(0.3)
         return await cli.resolve_target(live, target)
     except ValueError as exc:
         raise UsageError(str(exc)) from exc
 
 
+async def resolve_selector(live: BrowserSession, selector: str) -> str:
+    """`resolve_target` plus a CSS syntax check, for tools that run no target check."""
+    css = await resolve_target(live, selector)
+    await actionability.validate_selector(live.page, css)
+    return css
+
+
 # The element typing goes to, kept in the isolated world for the check after it. One
 # the page replaced or navigated away from meanwhile is not looked up again: another
 # element under the same selector says nothing about where the keys went.
-FIELD = r"""(selector, mark) => {
+READ_FIELD = r"""(mark, targeted) => {
   const active = () => {
     let el = document.activeElement;
     while (el && el.shadowRoot && el.shadowRoot.activeElement) el = el.shadowRoot.activeElement;
@@ -975,12 +1136,28 @@ FIELD = r"""(selector, mark) => {
     || el.matches('textarea, [role=textbox], [role=combobox], [role=searchbox], input:not([type=button],'
       + ' [type=submit], [type=reset], [type=checkbox], [type=radio], [type=file], [type=image],'
       + ' [type=range], [type=color])');
-  if (mark) globalThis.__surfskyField = selector ? document.querySelector(selector) : active();
+  if (mark) globalThis.__surfskyField = targeted ? globalThis.__surfskyTarget : active();
   const el = globalThis.__surfskyField;
   if (!el || !el.isConnected) return null;
   const value = el.matches('input, textarea') ? el.value : el.isContentEditable ? el.innerText : null;
-  return {editable: editable(el), value, focused: active() === el};
+  const type = el.matches('input') ? el.type : null;
+  return {editable: editable(el), value, type, focused: active() === el, readOnly: !!el.readOnly};
 }"""
+NON_TEXT_FIELDS = {
+    "range": "click it, then press ArrowLeft or ArrowRight",
+    "color": "surfsky_act cannot set it",
+    "file": "surfsky_act cannot set it",
+}
+TIME_PATTERN = r"(?P<hour>\d\d):(?P<minute>\d\d)(?::(?P<second>\d\d)(?:\.(?P<millisecond>\d{1,3}))?)?"
+DATE_PATTERN = r"(?P<year>\d{4})-(?P<month>\d\d)-(?P<day>\d\d)"
+DATE_FORMATS = {
+    "date": ("YYYY-MM-DD", DATE_PATTERN),
+    "datetime-local": ("YYYY-MM-DDTHH:MM", f"{DATE_PATTERN}[T ]{TIME_PATTERN}"),
+    "month": ("YYYY-MM", r"(?P<year>\d{4})-(?P<month>\d\d)"),
+    "time": ("HH:MM", TIME_PATTERN),
+    "week": ("YYYY-Www", r"(?P<year>\d{4})-W(?P<week>\d\d)"),
+}
+DATE_PART = re.compile(r"-webkit-datetime-edit-(\w+)-field")
 
 
 MOVED_FOCUS = (
@@ -989,40 +1166,133 @@ MOVED_FOCUS = (
 )
 
 
-async def insert(page: Page, css: str | None, text: str) -> None:
-    before = await page.evaluate(FIELD, css, False)
+async def insert_text(page: Page, text: str) -> None:
+    before = await page.evaluate(READ_FIELD, False)
     if before and not before["focused"]:
         raise ValueError(MOVED_FOCUS)
     await page.send("Input.insertText", {"text": text})
     if not before or before["value"] is None:
         return
     with anyio.move_on_after(INSERT_WAIT):  # an editor may redraw its text later
-        while await page.evaluate(FIELD, css, False) == before:
+        while await page.evaluate(READ_FIELD, False) == before:
             await anyio.sleep(0.1)
         return
     await page.keyboard.type(text)
 
 
-async def enter(
+async def require_focus(page: Page) -> None:
+    field = await page.evaluate(READ_FIELD, False)
+    if not (field and field["focused"]):
+        raise ValueError("the field did not take focus")
+
+
+async def type_at(page: Page, point: list[float], text: str, replace: bool) -> None:
+    """`Page.fill` or `Page.type` with the click on a point of the marked field."""
+    await page.mouse.click(*point)
+    await require_focus(page)
+    if replace:
+        await page.keyboard.press("ControlOrMeta+a")
+        if not text:
+            await page.keyboard.press("Backspace")
+    else:
+        mac = await page.evaluate("navigator.platform.startsWith('Mac')")
+        await page.keyboard.press("Meta+ArrowDown" if mac else "Control+End")
+    if text:
+        await page.keyboard.type(text)
+
+
+def parse_date(kind: str, text: str) -> dict[str, int] | None:
+    _, pattern = DATE_FORMATS[kind]
+    match = re.fullmatch(pattern, text)
+    if not match:
+        return None
+    parts = match.groupdict("0")
+    if "millisecond" in parts:
+        parts["millisecond"] = parts["millisecond"].ljust(3, "0")
+    return {name: int(digits) for name, digits in parts.items()}
+
+
+def date_parts(node: dict[str, Any]) -> list[tuple[str, int, int]]:
+    """The parts of a date field in the order it shows, with their bounds."""
+    flat = node.get("attributes", [])
+    attributes = dict(zip(flat[::2], flat[1::2], strict=True))
+    if part := DATE_PART.fullmatch(attributes.get("pseudo", "")):
+        # Chrome disables the year when min and max allow only one
+        if "disabled" in attributes:
+            return []
+        low, high = attributes["aria-valuemin"], attributes["aria-valuemax"]
+        return [(part[1], int(low), int(high))]
+    inner = [*node.get("shadowRoots", []), *node.get("children", [])]
+    return [part for child in inner for part in date_parts(child)]
+
+
+# away from the picker icon at the end of the field
+DATE_TEXT_POINT = """() => {
+  const el = globalThis.__surfskyTarget, box = el.getBoundingClientRect();
+  const x = box.width * (0.15 + 0.15 * Math.random()), rtl = getComputedStyle(el).direction === 'rtl';
+  return [rtl ? box.right - x : box.left + x, box.top + box.height * (0.4 + 0.2 * Math.random())];
+}"""
+
+
+async def type_date(
+    page: Page,
+    css: str,
+    point: list[float] | None,
+    kind: str,
+    date: dict[str, int] | None,
+) -> None:
+    """Fill a date field part by part, or empty it without a date."""
+    await page.mouse.click(*(point or await page.evaluate(DATE_TEXT_POINT)))
+    await require_focus(page)
+    tree = {"nodeId": await page._node_id(css), "depth": -1, "pierce": True}
+    parts = date_parts((await page.send("DOM.describeNode", tree))["node"])
+    for _ in parts[1:]:
+        await page.keyboard.press("ArrowLeft")
+    if not date:
+        for _ in parts:
+            await page.keyboard.press("Backspace")
+            await page.keyboard.press("ArrowRight")
+        return
+    if any(name == "ampm" for name, _, _ in parts):
+        hour = date["hour"]
+        date = {**date, "hour": hour % 12 or 12, "ampm": 2 if hour >= 12 else 1}
+    for name, low, high in parts:
+        value = date[name]
+        if name == "ampm" or kind == name == "month":  # a word in the browser's language
+            await page.keyboard.press("Backspace")
+            up, down = value - low + 1, high - value + 1
+            for _ in range(min(up, down)):
+                await page.keyboard.press("ArrowUp" if up <= down else "ArrowDown")
+            await page.keyboard.press("ArrowRight")
+        else:  # a part with all its digits passes the focus to the next
+            await page.keyboard.type(str(value).zfill(len(str(high))))
+
+
+async def enter_text(
     page: Page,
     css: str | None,
     text: str,
     target: str,
-    timeout: float,
     replace: bool = False,
+    point: list[float] | None = None,
 ) -> None:
-    """Type into `css`, or into the focused element.
+    """Type into `css`, by a click on `point` if there is one, or into the focused element.
 
     Human.type goes to whatever has focus, and a page can move it: a dialog that
     opens under the click or between the click and the keys. Typing is repeated only
     when no key was sent; after that the page may have used the text (a chat box that
     clears itself, a code field that submits) and a second run would double it."""
-    if css:
-        try:
-            await page.wait_for_selector(css, timeout=timeout)
-        except BrowserTimeoutError:
-            raise TimeoutError(f"{target} was not visible within {timeout:g} s") from None
-    before = await page.evaluate(FIELD, css, True)
+    before = await page.evaluate(READ_FIELD, True, css is not None)
+    kind = before and before.get("type")
+    if kind in NON_TEXT_FIELDS:
+        raise ValueError(
+            f"{target} is a {kind} field and takes no text: {NON_TEXT_FIELDS[kind]}"
+        )
+    date = parse_date(kind, text) if kind in DATE_FORMATS else None
+    if css and text and kind in DATE_FORMATS and not date:
+        raise ValueError(
+            f"{target} is a {kind} field: give its value as {DATE_FORMATS[kind][0]}"
+        )
     typed = text if len(text) <= MAX_TYPED else text[:1]
     if css is None:
         if not (before and before["editable"]):
@@ -1031,33 +1301,49 @@ async def enter(
             )
         await page.keyboard.type(typed)
     else:
-        send = page.fill if replace else page.type
+        if kind in DATE_FORMATS:
+            send = partial(type_date, page, css, point, kind, date)
+        elif point:
+            send = partial(type_at, page, point, typed, replace)
+        else:
+            send = partial(page.fill if replace else page.type, css, typed)
         try:
-            await send(css, typed)
+            await send()
         except ValueError as exc:
             if "did not take focus" not in str(exc):
                 raise
             await anyio.sleep(REFOCUS_WAIT)  # the click did not focus it: no key was sent
             try:
-                await send(css, typed)
+                await send()
             except ValueError:
                 raise ValueError(f"{target} did not take focus") from None
     if typed != text:
-        await insert(page, css, text[1:])
+        await insert_text(page, text[1:])
     after = None
     with suppress(SurfskyError):  # typing that navigates leaves no field to read
-        after = await page.evaluate(FIELD, css, False)
+        after = await page.evaluate(READ_FIELD, False)
+    unchanged = before and after and after["value"] == before["value"]
+    if replace and unchanged and after.get("readOnly") and after["value"] != text:
+        raise ValueError(
+            f"{target} is read-only and did not take the text: "
+            "click it and choose from what it opens"
+        )
     # anything else is the page's own handling of the text: a mask, a field that clears
     if (
         text
-        and before
-        and after
+        and unchanged
         and isinstance(after["value"], str)
-        and after["value"] == before["value"]
         and not after["focused"]
         and " ".join(text.split()) not in " ".join(after["value"].split())
     ):
         raise ValueError(MOVED_FOCUS)
+    if text and after and kind in DATE_FORMATS:
+        got = parse_date(kind, after["value"])
+        if not got or (date and got != date):
+            raise ValueError(
+                f"{target} is a {kind} field and did not take the text: "
+                f"fill it with a value it allows, as {DATE_FORMATS[kind][0]}"
+            )
 
 
 Action = Literal[
@@ -1108,73 +1394,211 @@ async def select_option(page: Page, css: str, value: str | None, target: str) ->
         raise ValueError(message) from None
 
 
-async def perform(live: BrowserSession, step: Step, timeout: float, later: bool) -> None:
-    page = live.page
+MODIFIER_NAMES = {
+    **{key.lower(): key for key in ("Alt", "Control", "ControlOrMeta", "Meta", "Shift")},
+    "option": "Alt",
+    "ctrl": "Control",
+    "cmd": "Meta",
+    "command": "Meta",
+}
+KEY_NAMES = {"esc": "Escape", "return": "Enter"}
+
+
+def normalize_key(key: str, modifiers: Modifiers | None) -> str:
+    """The key as Human.press reads it: it drops a modifier it does not know."""
+    *names, last = key.split("+")
+    last = {**MODIFIER_NAMES, **KEY_NAMES}.get(last.lower(), last)
+    held: list[str] = [*(modifiers or ())]
+    for name in names:
+        modifier = name.lower().removesuffix("left").removesuffix("right")
+        if modifier not in MODIFIER_NAMES:
+            raise UsageError(
+                f"no modifier {name!r} in key {key!r}: "
+                "use Alt, Control, ControlOrMeta, Meta or Shift"
+            )
+        held.append(MODIFIER_NAMES[modifier])
+    held = list(dict.fromkeys(held))
+    if held and len(last) == 1 and "Shift" not in held:
+        last = last.lower()
+    if held == ["Control"] and last == "a":
+        held = ["ControlOrMeta"]  # on a Mac Control+A moves the caret
+    return "+".join([*held, last])
+
+
+REASONS = {
+    "unknown": "not known: the page did not answer",
+    "absent": "not on the page",
+    "hidden": "not visible",
+    "shadow": "in a shadow root: click it, then type to @focused",
+    "moving": "moving",
+    "outside": "out of view",
+    "disabled": "disabled",
+    "covered": "covered by {by}",
+}
+
+
+async def wait_until_ready(
+    live: BrowserSession,
+    step: Step,
+    started: float,
+    timeout: float,
+    checked: str | None = None,
+) -> tuple[str, list[float] | None, bool]:
+    """The target's selector, the point to press if it needs one, and whether a popup was met."""
+    page, target = live.page, step.target
+    if not target or target == cli.FOCUSED or step.action == "press":
+        return "", None, False
+    deadline = started + timeout
+    css = checked
+    missing: NotFound | None = None
+    found: dict[str, Any] = {}
+    state, wheel = "unknown", None
+    banner = None
+    popups_left = 2
+    popup_found = False
+    position_before_scroll = None
+    failed_scrolls = 0
+    while anyio.current_time() < deadline:
+        with anyio.CancelScope(deadline=deadline) as scope:
+            try:
+                held = css is not None
+                css = css or await resolve_target(live, target)
+                found = await actionability.check_target(
+                    page, css, step.action, again=held
+                )
+                missing = None
+            except NotFound as exc:
+                found = {"state": "absent"}
+                missing = exc
+        if scope.cancelled_caught:
+            break
+        state, wheel = found["state"], found.get("wheel")
+        if wheel:
+            failed_scrolls = (
+                failed_scrolls + 1 if found["position"] == position_before_scroll else 0
+            )
+            if failed_scrolls > 1:
+                wheel = None
+                if found.get("shown"):
+                    state = "ready"
+        if css and state == "ready":
+            return css, found.get("point"), popup_found
+        if state == "no select":
+            raise ValueError(
+                f"{target} is not a <select>: click it, "
+                "then click the option in the list it opens"
+            )
+        if state == "covered" and banner and not banner.closed and banner.covers:
+            break
+        cannot_hit = state == "covered" or (state == "outside" and not wheel)
+        popup = None
+        if cannot_hit and (banner is None or banner.closed):
+            popup = banner = await close_cookie_banner(live, deadline, over_target=True)
+        if wheel and not popup:
+            position_before_scroll = found["position"]
+            with anyio.CancelScope(deadline=deadline):
+                await actionability.turn_wheel(page, wheel, again=failed_scrolls > 0)
+        elif cannot_hit and popups_left and not popup:
+            closing = popups.close_popup(page, deadline)
+            if popup := await add_popup_note(live, "popup", closing):
+                popups_left = popups_left - 1 if popup.closed else 0
+        if popup or state == "absent":
+            popup_found = popup_found or popup is not None
+            css, position_before_scroll = checked, None
+            if checked and state == "absent":
+                break
+        await anyio.sleep(READY_POLL)
+    if state == "covered" and banner and not banner.closed and banner.covers:
+        raise ValueError(f"a cookie banner covers {target}, {banner.note}")
+    reason = REASONS[state].format_map(found)
+    if state == "outside" and not wheel:
+        reason += ", and scrolling does not bring it into view"
+    error = NotFound if state in ("absent", "hidden") else ValueError
+    message = f"{target} is {reason} (waited {timeout:g} s)"
+    if css and (matches := await actionability.count_matches(page, css)) > 1:
+        message += (
+            f"; it is the first of {matches} elements that match: "
+            "target the one you mean by its @N"
+        )
+    raise missing or error(message)
+
+
+async def click_lost(
+    live: BrowserSession, target: str | None, before: PageDigest
+) -> bool:
+    """Whether the page did not get the click, so that it can be repeated."""
+    missed = await actionability.click_missed(live.page)
+    if missed == "frame":
+        raise ValueError(f"the press went into a frame that came over {target}")
+    if missed != "released":
+        return bool(missed)
+    # the page got the press: a repeat could do the same thing twice
+    live.add_note(
+        "the mouse button was released over another element: check that the click worked"
+    )
+    return False
+
+
+async def run_step(
+    page: Page, step: Step, css: str, point: list[float] | None, timeout: float
+) -> None:
     target = step.target or ""
     match step.action:
-        case "click" | "dblclick" | "hover":
-            css = await resolve_target(live, target, later=later)
-            if step.action == "hover":
-                await page.hover(css, timeout=timeout)
-            elif step.action == "click":
-                await page.click(css, modifiers=step.modifiers, timeout=timeout)
-            else:
-                await page.dblclick(css, modifiers=step.modifiers, timeout=timeout)
+        case "hover" if point:
+            await page.mouse.move(*point)
+        case "hover":
+            await page.hover(css, timeout=timeout)
+        case "click" if point:
+            await page.mouse.click(*point, modifiers=step.modifiers)
+        case "click":
+            await page.click(css, modifiers=step.modifiers, timeout=timeout)
+        case "dblclick" if point:
+            params = {"x": point[0], "y": point[1], "modifiers": step.modifiers or []}
+            await page.send("Human.dblclick", params)
+        case "dblclick":
+            await page.dblclick(css, modifiers=step.modifiers, timeout=timeout)
         case "fill":
-            css = await resolve_target(live, target, later=later)
-            await enter(page, css, step.text or "", target, timeout, replace=True)
-        case "type":
-            css = (
-                None
-                if target == cli.FOCUSED
-                else await resolve_target(live, target, later=later)
+            await enter_text(
+                page, css, step.text or "", target, replace=True, point=point
             )
-            await enter(page, css, step.text or "", target, timeout)
+        case "type":
+            await enter_text(page, css or None, step.text or "", target, point=point)
         case "press":
-            await page.keyboard.press(step.key or "", modifiers=step.modifiers)
+            await page.keyboard.press(step.key or "")
         case "select":
-            css = await resolve_target(live, target, later=later)
             await select_option(page, css, step.value, target)
-        case "scroll":
-            if target:
-                css = await resolve_target(live, target, later=later)
-                await page.scroll_into_view(css)
-            else:
-                dy = step.delta_y
-                if dy is None:  # a reader paging: most of a screen, no page JS
-                    metrics = await page.send("Page.getLayoutMetrics")
-                    dy = round(
-                        metrics["cssVisualViewport"]["clientHeight"]
-                        * random.uniform(0.6, 0.9)
-                    )
-                await page.scroll(delta_y=dy)
+        case "scroll" if not css:
+            dy = step.delta_y
+            if dy is None:  # a reader paging: most of a screen, no page JS
+                metrics = await page.send("Page.getLayoutMetrics")
+                dy = round(
+                    metrics["cssVisualViewport"]["clientHeight"]
+                    * random.uniform(0.6, 0.9)
+                )
+            await page.scroll(delta_y=dy)
 
 
 async def step_failure(
     live: BrowserSession,
     before: str,
+    baseline: PageDigest,
     exc: Exception,
     index: int,
-    steps: list[Step],
+    steps: list[Step] | None,
     hint: str | None = None,
 ) -> CallToolResult:
-    """The failed step's error with the page as the steps before it left it."""
+    """The error of the action, or of the step at `index`, with the page as it is now."""
     failed = error_result(exc, hint=hint)
-    text = re.sub(
-        r"^error \[(\w+)\]:",
-        rf"error [\1] at step {index + 1} of {len(steps)} ({steps[index].action}):",
-        cast(TextContent, failed.content[0]).text,
-    )
-    done = (
-        "no step is done"
-        if index == 0
-        else "step 1 is done"
-        if index == 1
-        else f"steps 1-{index} are done"
-    )
+    text = cast(TextContent, failed.content[0]).text
+    now = "the page is now"
+    if steps:
+        where = f"at step {index + 1} of {len(steps)} ({steps[index].action})"
+        text = re.sub(r"^error \[(\w+)\]:", rf"error [\1] {where}:", text)
+        done = {0: "no step is done", 1: "step 1 is done"}
+        now = f"{done.get(index, f'steps 1-{index} are done')}; {now}"
     with suppress(Exception):
-        state = await action_result(live, before, want_snapshot=True)
-        text += f"\n{done}; the page is now:\n{cast(TextContent, state.content[0]).text}"
+        state = await action_result(live, before, want_snapshot=True, baseline=baseline)
+        text += f"\n{now}:\n{cast(TextContent, state.content[0]).text}"
     # no structured content: a host would show it in place of the page state
     return CallToolResult(content=[TextContent(type="text", text=text)], is_error=True)
 
@@ -1192,7 +1616,7 @@ async def surfsky_act(
     key: Annotated[
         str | None,
         Field(
-            description="Key for press: Enter, Tab, Escape, Backspace, ArrowDown, or a combination like Control+A."
+            description="Key for press: Enter, Tab, Escape, Backspace, ArrowDown, Control+A, ControlOrMeta+K."
         ),
     ] = None,
     value: Annotated[
@@ -1221,20 +1645,20 @@ async def surfsky_act(
         Field(
             gt=0,
             le=MAX_ELEMENT_TIMEOUT,
-            description="Seconds to wait for the element (default 10, at most 30).",
+            description="Seconds for the element to appear, stand still and be enabled (default 10, at most 30).",
         ),
     ] = ELEMENT_TIMEOUT,
     snapshot: IncludeSnapshot = True,
 ) -> CallToolResult:
     """Perform input on the active tab with human-like mouse and keyboard, then return the
-    page state (url, navigated, changed) and a fresh snapshot with @N refs. Use it for
-    every click, form entry and keypress; pass steps to run a known sequence (fill a
-    form, then submit) in one call. Actions: click, dblclick, hover (target); fill
+    page state (url, navigated, changed, new_tab) and a fresh snapshot with @N refs. Use
+    it for every click, form entry and keypress; pass steps to run a known sequence (fill
+    a form, then submit) in one call. Actions: click, dblclick, hover (target); fill
     (target, text: replaces the value); type (target, text: appends keystrokes; target
     '@focused' types into the focused element without clicking); press (key); select
     (target, value); scroll (target scrolls it into view, delta_y scrolls the page,
-    neither scrolls most of a screen down). steps stop at the first failure: the error
-    names the step and carries the page state and snapshot to continue from. changed:
+    neither scrolls most of a screen down). A failure says why and carries the page state
+    and snapshot to continue from; steps stop at the first one and name it. changed:
     false means nothing observable happened: snapshot or wait instead of repeating.
     Stop before a payment or final confirmation the user did not ask for.
     """
@@ -1257,31 +1681,63 @@ async def surfsky_act(
         refuse_unknown(step.model_extra)
         for name in NEEDS[step.action]:
             require(getattr(step, name), step.action, name)
+        if step.target == cli.FOCUSED and step.action not in ("type", "press"):
+            raise UsageError(f"@focused is a target for type, not for {step.action}")
+        if step.action == "press":
+            step.key = normalize_key(step.key or "", step.modifiers)
     async with acquire(ctx, session_id) as live:
         before = await live.page.url()
+        started = anyio.current_time()
+        deadline = started + STEPS_TIMEOUT
+        baseline = await page_digest(live)
         watch(live.page)
-        deadline = anyio.current_time() + STEPS_TIMEOUT
+        fail = partial(step_failure, live, before, baseline)
         for index, step in enumerate(todo):
-            if index and anyio.current_time() > deadline:
-                late = TimeoutError(
-                    f"the call reached {STEPS_TIMEOUT:.0f} s, the limit of one call, "
-                    "before this step started"
-                )
-                hint = "see what the page shows below, then send what is left in another call"
-                return await step_failure(live, before, late, index, todo, hint)
             try:
                 if index:
-                    await wait_for_load(live.page)
-                await perform(live, step, timeout, later=index > 0)
+                    with anyio.CancelScope(deadline=deadline):
+                        await wait_for_load(live.page)
+                    if anyio.current_time() >= deadline:
+                        exc = TimeoutError(
+                            f"the call reached {STEPS_TIMEOUT:.0f} s, the limit of one "
+                            "call, before this step started"
+                        )
+                        hint = "see what the page shows below, then send what is left in another call"
+                        return await fail(exc, index, steps, hint)
+                    started = anyio.current_time()
+                now = await page_digest(live) if index else baseline
+                limit = min(timeout, round(deadline - started, 1))
+                css, point, popup_found = await wait_until_ready(
+                    live, step, started, limit
+                )
+                left = max(1.0, started + limit - anyio.current_time())
+                last = await page_digest(live)
+                if popup_found and now == baseline:
+                    baseline = last._replace(tabs=baseline.tabs)
+                await run_step(live.page, step, css, point, left)
+                if "click" in step.action and await click_lost(live, step.target, last):
+                    left = max(1.0, round(started + limit - anyio.current_time(), 1))
+                    css, point, _ = await wait_until_ready(
+                        live, step, anyio.current_time(), left, css
+                    )
+                    await run_step(live.page, step, css, point, left)
+                    if await click_lost(live, step.target, last):
+                        raise ValueError(
+                            f"another element came over {step.target} twice as the mouse "
+                            "moved, it was not clicked: see what the page shows"
+                        )
             except Exception as exc:
-                if steps is None:
-                    raise
-                return await step_failure(live, before, exc, index, todo)
+                return await fail(exc, index, steps)
         extra = {"steps": len(todo)} if steps else {}
         if live.solving:
             await solve_captcha(live, deadline)
         return await action_result(
-            live, before, want_snapshot=snapshot, action=True, **extra
+            live,
+            before,
+            want_snapshot=snapshot,
+            baseline=baseline,
+            before_input=last,
+            **extra,
         )
 
 
@@ -1325,16 +1781,23 @@ async def surfsky_wait(
         raise UsageError("pass selector, url_contains, text or seconds")
     async with acquire(ctx, session_id) as live:
         page = live.page
-        if selector:
-            css = await resolve_target(live, selector)
-            if gone:
-                await page.wait_for_function(GONE, css, timeout=timeout)
-            else:
-                await page.wait_for_selector(css, timeout=timeout)
-        if url_contains:
-            await page.wait_for_url(url_contains, timeout=timeout)
-        if text:
-            await page.wait_for_function(HAS_TEXT, text, timeout=timeout)
+        missing = ""
+        try:
+            if selector:
+                missing = f"{selector!r} was not {'gone' if gone else 'visible'}"
+                css = await resolve_selector(live, selector)
+                if gone:
+                    await page.wait_for_function(GONE, css, timeout=timeout)
+                else:
+                    await page.wait_for_selector(css, timeout=timeout)
+            if url_contains:
+                missing = f"the address did not contain {url_contains!r}"
+                await page.wait_for_url(url_contains, timeout=timeout)
+            if text:
+                missing = f"the page did not show {text!r}"
+                await page.wait_for_function(HAS_TEXT, text, timeout=timeout)
+        except BrowserTimeoutError:
+            raise TimeoutError(f"{missing} within {timeout:g} s") from None
         if seconds:
             await anyio.sleep(seconds)
         header, page_data = await page_state(live)
@@ -1380,10 +1843,10 @@ async def surfsky_tab(
     ] = None,
 ) -> CallToolResult:
     """Manage the tabs of a session: list (index, id, url, title, active), new (opens a tab
-    and makes it active), switch, close. Use list then switch when a click opened a popup
-    or a target=_blank link: the new page is another tab. Refs belong to a tab: take
-    surfsky_snapshot after switching. The session's first tab cannot be closed; navigate
-    it instead. The cloud allows five tabs per session.
+    and makes it active), switch, close. Switch to the new_tab an action's result names: a
+    popup or a target=_blank link. Refs belong to a tab: take surfsky_snapshot after
+    switching. The session's first tab cannot be closed; navigate it instead. The cloud
+    allows five tabs per session.
     """
     async with acquire(ctx, session_id) as live:
         browser = live.browser
@@ -1407,6 +1870,8 @@ async def surfsky_tab(
             if url:
                 await page.goto(with_scheme(url))
             live.page, live.state["target_id"] = page, page.target_id
+            if url:
+                await close_cookie_banner(live)
             header, page_data = await page_state(live, tab=page.target_id[:8])
             return result(header, page_data)
         if action == "switch":
@@ -1514,9 +1979,12 @@ async def surfsky_scrape(
             filter(None, (served.type, served.country, served.region, served.city))
         )
         challenge = scraped.challenge
-        note = challenge and (
-            f"{challenge.kind} met, {'solved' if challenge.solved else 'not solved'}"
-        )
+        note = None
+        if challenge:
+            note = (
+                f"{challenge.kind} met, {'solved' if challenge.solved else 'not solved'}"
+            )
+        content_type = scraped.content_type
     else:
         # The SDK stops the session on exit and shields that stop from cancellation.
         async with client.browser(profile_uuid=profile_uuid, **options) as browser:
@@ -1532,6 +2000,7 @@ async def surfsky_scrape(
                 "title": await browser.title(),
                 "raw_html": await browser.content(),
             }
+            content_type = await browser.evaluate("document.contentType")
             image = (
                 await browser.screenshot(format="jpeg", quality=60)
                 if "screenshot" in wanted
@@ -1541,11 +2010,12 @@ async def surfsky_scrape(
             lambda: build(data, text_formats, main_content=only_main_content)
         )
         served_by = None
+    pdf = pdf_note(content_type)
     header: dict[str, Any] = {
         "url": built.get("url"),
         "status": built.get("status"),
         "proxy": served_by,
-        "note": note,
+        "note": join_notes(note, pdf),
     }
     page: dict[str, Any] = {"title": built.get("title")}
     parts: list[str] = []

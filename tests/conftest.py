@@ -1,5 +1,6 @@
 import asyncio
 import inspect
+import re
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
 
@@ -15,6 +16,10 @@ from surfsky import (
 )
 from surfsky.browser.actions import Keyboard, Mouse
 from surfsky.types import ChallengeResult, ScrapeResult
+
+from surfsky_mcp import tools
+from surfsky_mcp.actionability import CHECK_TARGET, CLICK_MISSED, COUNT_MATCHES
+from surfsky_mcp.popups import FIND_BANNER, FIND_POPUP
 
 HTML = '<html><body><h1>Hi</h1><p>Text <a href="/x">x</a></p></body></html>'
 WALK = {
@@ -106,6 +111,8 @@ class FakePage(Recorder):
         self.ignores_inserted = False
         self.challenge = ChallengeResult(status="none")
         self.check_error = None
+        self.banners = []
+        self.targets = []
 
     async def status(self):
         return 200
@@ -171,11 +178,24 @@ class FakePage(Recorder):
         self.typed(text)
 
     async def evaluate(self, expression, *args, **kwargs):
+        if expression == tools.DIGEST:
+            return [0, 0]
         self.calls.append(("evaluate", (expression, *args), kwargs))
         if expression.startswith("(limit, interactive, find)"):
             return self.walk
-        if expression.startswith("(selector, mark)"):
-            if self.check_error and not args[1]:
+        if expression == CHECK_TARGET:
+            return self.targets.pop(0) if self.targets else {"state": "ready"}
+        if expression in (FIND_POPUP, CLICK_MISSED):
+            return None
+        if expression == COUNT_MATCHES:
+            return 1
+        if expression == FIND_BANNER:
+            found = self.banners.pop(0) if self.banners else None
+            if isinstance(found, Exception):
+                raise found
+            return found
+        if expression == tools.READ_FIELD:
+            if self.check_error and not args[0]:
                 raise self.check_error
             return self.field and dict(self.field)
         return self.evaluate_result
@@ -324,6 +344,7 @@ class FakeClient:
         self.challenge = None
         self.proxy = None
         self.status = 200
+        self.content_type = "text/html"
 
     def with_options(self, **_):
         return self
@@ -349,6 +370,7 @@ class FakeClient:
             final_url=url,
             status=self.status,
             title="Hi",
+            content_type=self.content_type,
             session=session,
             markdown="# Hi\n\nText [x](/x)" if "markdown" in formats else None,
             links=["https://e.test/x"] if "links" in formats else None,
@@ -395,7 +417,14 @@ def server_error():
 
 
 @pytest.fixture
-async def client(fakes, monkeypatch):
+def no_settling(monkeypatch):
+    """The pages of most tests react at once: a result need not wait for it."""
+    monkeypatch.setattr(tools, "FIRST_CHANGE_WAIT", 0)
+    monkeypatch.setattr(tools, "UNCHANGED_WAIT", 0)
+
+
+@pytest.fixture
+async def client(fakes, no_settling, monkeypatch):
     from mcp.client import Client
 
     from surfsky_mcp import server
@@ -418,4 +447,9 @@ def header_of(result):
 
 def error_of(result):
     assert result.is_error, text_of(result)
-    return result.structured_content["error"]
+    if result.structured_content:
+        return result.structured_content["error"]
+    code, message, hint = re.match(
+        r"error \[(\w+)\][^:]*: (.*)(?:\nhint: (.*))?", text_of(result)
+    ).groups()
+    return {"code": code, "message": message, "hint": hint}

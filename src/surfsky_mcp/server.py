@@ -111,7 +111,7 @@ def create_server(
     )
     if oauth:
         server.custom_route("/authorize/callback", methods=["GET"])(oauth.callback)
-    tools.register(server)
+    tools.register(server, hosted=accounts is not None)
     return server
 
 

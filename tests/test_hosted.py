@@ -193,6 +193,31 @@ async def test_started_session_is_the_connections_current_session(hosted):
     assert current["session_id"] == second["session_id"]
 
 
+async def test_the_schema_asks_for_the_session_of_every_browser_call(hosted, client):
+    """An agent leaves out what is optional, and without a connection nothing else says whose
+    session is meant. A local server has one agent and its default session."""
+
+    async def asking(mcp_client):
+        listed = (await mcp_client.list_tools()).tools
+        return {
+            t.name for t in listed if "session_id" in t.input_schema.get("required", [])
+        }
+
+    async with connect(hosted, "tok-de") as remote:
+        assert await asking(remote) == {
+            "surfsky_act",
+            "surfsky_evaluate",
+            "surfsky_navigate",
+            "surfsky_read",
+            "surfsky_screenshot",
+            "surfsky_session_stop",
+            "surfsky_snapshot",
+            "surfsky_tab",
+            "surfsky_wait",
+        }
+    assert await asking(client) == {"surfsky_session_stop"}
+
+
 async def test_two_connections_on_one_token_keep_their_own_session(hosted):
     async with connect(hosted, "tok-de") as one, connect(hosted, "tok-de") as two:
         first = (await one.call_tool("surfsky_session_start", {})).structured_content
@@ -203,7 +228,12 @@ async def test_two_connections_on_one_token_keep_their_own_session(hosted):
         on_two = header_of(
             await two.call_tool("surfsky_navigate", {"url": "https://e.test/"})
         )
+        listed = (await one.call_tool("surfsky_session_list", {})).structured_content
     assert first["session_id"] != second["session_id"]
+    assert {row["session_id"]: row["owned"] for row in listed["sessions"]} == {
+        first["session_id"]: True,
+        second["session_id"]: False,
+    }
     assert on_one["session_id"] == first["session_id"]
     assert on_two["session_id"] == second["session_id"]
 
@@ -289,51 +319,19 @@ async def test_hosted_instructions_say_to_start_a_session_first(hosted):
     assert "Keep the session_id" not in server.INSTRUCTIONS
 
 
-async def test_without_connections_the_only_session_is_current(hosted):
-    """The 2026-07-28 revision has no handshake, so no connection to remember a session for."""
-    async with (
-        connect(hosted, "tok-de", mode="auto") as client,
-        connect(hosted, "tok-de") as legacy,
-    ):
+async def test_without_a_connection_a_call_has_to_name_its_session(hosted):
+    """The 2026-07-28 revision has no handshake, and two agents on one token send the same
+    requests: the only open session can be the other one's."""
+    async with connect(hosted, "tok-de", mode="auto") as client:
         assert client.protocol_version == "2026-07-28"
-        theirs = (await legacy.call_tool("surfsky_session_start", {})).structured_content
-        not_mine = error_of(
-            await client.call_tool("surfsky_navigate", {"url": "https://e.test/"})
-        )
-        await legacy.call_tool(
-            "surfsky_session_stop", {"session_id": theirs["session_id"]}
-        )
-        sid = (await client.call_tool("surfsky_session_start", {})).structured_content[
-            "session_id"
-        ]
-        only = await client.call_tool("surfsky_navigate", {"url": "https://e.test/"})
-        other = (await client.call_tool("surfsky_session_start", {})).structured_content
-        unnamed = error_of(
-            await client.call_tool("surfsky_navigate", {"url": "https://e.test/"})
-        )
-        named = await client.call_tool(
-            "surfsky_navigate", {"url": "https://e.test/", "session_id": sid}
-        )
-        await client.call_tool("surfsky_session_stop", {"session_id": sid})
-        left = await client.call_tool("surfsky_navigate", {"url": "https://e.test/"})
-    assert not_mine["code"] == "no_session"  # a connection's session stays its own
-    assert header_of(only)["session_id"] == sid
+        started = await client.call_tool("surfsky_session_start", {})
+        sid = started.structured_content["session_id"]
+        page = {"url": "https://e.test/"}
+        unnamed = error_of(await client.call_tool("surfsky_navigate", page))
+        named = await client.call_tool("surfsky_navigate", {**page, "session_id": sid})
     assert unnamed["code"] == "no_session" and "session_id" in unnamed["message"]
+    assert "your session goes on" in unnamed["hint"]
     assert header_of(named)["session_id"] == sid
-    assert header_of(left)["session_id"] == other["session_id"]
-
-
-async def test_without_connections_a_connections_earlier_session_is_not_current(hosted):
-    async with (
-        connect(hosted, "tok-de", mode="auto") as client,
-        connect(hosted, "tok-de") as legacy,
-    ):
-        await legacy.call_tool("surfsky_session_start", {})
-        await legacy.call_tool("surfsky_session_start", {})
-        theirs = error_of(
-            await client.call_tool("surfsky_navigate", {"url": "https://e.test/"})
-        )
-    assert theirs["code"] == "no_session"
 
 
 async def test_session_reaped_under_a_caller_without_a_connection(hosted):

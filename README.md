@@ -110,7 +110,7 @@ Claude Desktop:
 | `surfsky_act`           | click, dblclick, hover, fill, type, press, select, scroll           |
 | `surfsky_wait`          | Wait for an element, a URL substring, page text or a fixed delay    |
 | `surfsky_read`          | Read the tab as markdown, text, html or links                       |
-| `surfsky_screenshot`    | Viewport as JPEG; full page or one element as PNG                   |
+| `surfsky_screenshot`    | Viewport or full page as JPEG, an element as PNG, cut at 8,000 px   |
 | `surfsky_evaluate`      | Run JavaScript, in an isolated world unless `main_world` is set     |
 | `surfsky_tab`           | List, open, switch or close tabs                                    |
 | `surfsky_status`        | Credentials, plan limits, proxy traffic, sessions this server owns  |
@@ -119,6 +119,9 @@ Targets are a CSS selector, `@N` from a snapshot of the same tab and URL, or
 `text=words`. No XPath. Iframe and shadow-root contents are not in the snapshot.
 A custom element that only wraps one native control, such as a design-system
 button, is listed as that control.
+
+`surfsky_act` scrolls to its target and waits until it can be pressed. If that takes
+longer than `timeout`, the error says why, such as covered or disabled.
 
 `surfsky_act` with `steps` runs up to 20 actions in one call and starts none after
 45 seconds. The first failing step stops the run; the error names it and carries
@@ -144,8 +147,7 @@ fingerprint OS or a second browser.
 
 Hosted server: there is no default session. Browser tools use the session your
 client last started, and `session_id` picks another. A client that keeps no
-connection between calls gets the account's only running session and must pass
-`session_id` when several run.
+connection, such as Claude Code, has to pass `session_id` in every browser call.
 
 With a `url`, `surfsky_session_start` opens the session on that page: the Scraping
 API reaches it on a proxy the site accepts, passes challenge pages, and the browser
@@ -196,6 +198,20 @@ A 200 with a short page, or one asking to prove you are human, is still a
 challenge. If a site blocks every fresh browser, use a session with a saved
 `profile_uuid`.
 
+## Cookie banners
+
+A session refuses a cookie banner when a page opens or when one covers the target of
+`surfsky_act`. Without a refuse button it closes the banner or saves its default choices.
+It never presses an accept button. The `note` says what happened:
+
+- `cookie_banner met, refused (onetrust)`, `closed`, or `closed with its default choices`
+- `cookie_banner met, not closed (onetrust)`
+- `cookie_banner met, not closed: refusing it needs a paid subscription`
+
+`refuse_cookies: false` in `surfsky_session_start` leaves banners open.
+
+Any other popup over the target is closed by its close button: `popup met, closed`.
+
 ## Limits
 
 | What                                             | Limit                                         |
@@ -206,7 +222,7 @@ challenge. If a site blocks every fresh browser, use a session with a saved
 | Snapshot in `surfsky_navigate` and `surfsky_act` | first 80 rows                                 |
 | `surfsky_read` with `selector` and `limit`       | 100 elements                                  |
 | `surfsky_act` `steps`                            | 20 actions, none started after 45 s           |
-| `surfsky_act` `timeout`, to find the element     | 10 s, at most 30                              |
+| `surfsky_act` `timeout`, to reach the element    | 10 s, at most 30                              |
 | Text typed by `surfsky_act`                      | 50 chars; longer text is inserted at once     |
 | `timeout` of navigate, scrape and wait           | 30 s by default                               |
 | Tabs per session                                 | 5                                             |
@@ -253,11 +269,11 @@ Errors come back as `error [code]: message` with a hint.
 | Code or note                           | Cause and fix                                                                                             |
 | -------------------------------------- | --------------------------------------------------------------------------------------------------------- |
 | `auth`                                 | Token or base URL did not reach the server process: check the `env` block of the client config. The hosted server answers a bad token with HTTP 401 at connect |
-| `no_session`                           | Hosted: nothing is running, or several are and the call named none. Call `surfsky_session_start` or pass `session_id` |
+| `no_session`                           | Hosted: the call named no session. Pass the `session_id` from `surfsky_session_start`, or start one. |
 | `session_gone`                         | The session stopped, idled out, or the server restarted. Start another; page state is lost                |
 | `stale_ref`                            | The page changed under the `@N` refs. Call `surfsky_snapshot` and pick the target again                   |
 | `timeout`                              | Nothing arrived in time. Retry with a longer `timeout`, or `wait_until: "domcontentloaded"` or `"commit"`                          |
-| `plan_full`, `quota`                   | Parallel sessions or traffic are used up. `surfsky_session_list` and `surfsky_session_stop` free a slot; `surfsky_status` shows the limits. Do not retry in a loop |
+| `plan_full`, `quota`                   | Parallel sessions or traffic are used up. Stop a session you started, or wait; `surfsky_status` shows the limits. Do not retry in a loop |
 | `insufficient_balance`, `plan_limit`   | Top up, or change the plan, in the dashboard                                                              |
 | `note: navigation did not reach 'load'` | A request stayed open past the timeout. Status and content are there, late content may be missing. Use `wait_until: "domcontentloaded"` and `surfsky_wait` (`wait_for` in `surfsky_scrape`) for the element you need |
 

@@ -3,7 +3,7 @@ import gc
 import anyio
 import pytest
 from mcp.types import ImageContent
-from surfsky import BrowserTimeoutError, ConfigurationError
+from surfsky import BrowserTimeoutError, CDPError, ConfigurationError
 from surfsky.types import ScrapeChallenge, ScrapeResultProxy
 
 from tests.conftest import WALK, FakePage, error_of, header_of, text_of
@@ -97,7 +97,7 @@ async def test_tool_definitions_carry_no_generated_noise(client):
     size = sum(
         len(tool.model_dump_json(exclude_none=True, by_alias=True)) for tool in listed
     )
-    assert size < 20_500, size  # every host pays for these bytes in each conversation
+    assert size < 20_600, size  # every host pays for these bytes in each conversation
 
 
 async def test_optional_parameters_may_be_omitted_or_null(client, fakes):
@@ -613,6 +613,36 @@ async def test_navigate_and_act_return_the_page_behind_a_captcha(
     )
 
 
+REJECT = {"action": "refuse", "engine": "onetrust", "x": 40, "y": 50}
+COVERED = {"state": "covered", "by": "another element"}
+
+
+async def test_navigate_leaves_a_cookie_banner_it_has_no_time_for(
+    client, fakes, monkeypatch
+):
+    from surfsky_mcp import tools
+
+    await client.call_tool("surfsky_navigate", {"url": "https://e.test/"})
+    browser = fakes.browsers[0]
+    browser.banners = [CDPError("the page navigated")]
+    assert not (await client.call_tool("surfsky_navigate", {"go": "reload"})).is_error
+
+    monkeypatch.setattr(tools, "NAVIGATE_BUDGET", tools.REPLY_MARGIN + 6)
+    browser.banners = [REJECT, REJECT]
+    await client.call_tool("surfsky_navigate", {"url": "https://e.test/two"})
+    assert not browser.mouse.called("click")
+
+
+async def test_cookie_banners_are_kept_on_request(client, fakes):
+    started = await client.call_tool("surfsky_session_start", {"refuse_cookies": False})
+    browser = fakes.browsers[0]
+    browser.banners = [REJECT, REJECT]
+    session_id = started.structured_content["session_id"]
+    page = {"url": "https://e.test/", "session_id": session_id}
+    result = await client.call_tool("surfsky_navigate", page)
+    assert "note" not in header_of(result) and not browser.mouse.calls
+
+
 async def test_navigate_does_not_wait_for_load_after_its_own_wait(client, fakes):
     await client.call_tool(
         "surfsky_navigate", {"url": "https://e.test/", "wait_until": "domcontentloaded"}
@@ -857,7 +887,7 @@ async def test_read_limit_returns_the_first_matches_as_separate_items(client, fa
     browser.counts[".card"] = 7
     browser.evaluate_result = ["<div><h3>A</h3><p>$1</p></div>", "<div><h3>B</h3></div>"]
     cards = await client.call_tool("surfsky_read", {"selector": ".card", "limit": 2})
-    assert browser.called("evaluate")[-1][1][1:] == (".card", 2, False)
+    assert browser.called("evaluate")[-2][1][1:] == (".card", 2, False)
     assert header_of(cards)["matches"] == "7"
     content = text_of(cards).split("\n\n", 2)[2].rsplit("\n", 1)[0]
     assert content == "[1 of 7]\n### A\n\n$1\n\n[2 of 7]\n### B"
@@ -951,9 +981,7 @@ async def test_screenshot_returns_image_block(client, fakes):
     assert header_of(result)["format"] == "jpeg" and header_of(result)["bytes"] == "9"
     assert fakes.browsers[0].called("bring_to_front")
     shot = fakes.browsers[0].called("screenshot")[0][2]
-    assert shot == {"selector": None, "full_page": False, "format": "jpeg", "quality": 60}
-    full = await client.call_tool("surfsky_screenshot", {"full_page": True})
-    assert full.content[1].mime_type == "image/png"
+    assert shot == {"format": "jpeg", "quality": 60}
 
 
 async def test_evaluate_returns_json_and_uses_isolated_world(client, fakes):
@@ -977,11 +1005,9 @@ async def test_act_click_by_ref_reports_change(client, fakes):
     result = await client.call_tool(
         "surfsky_act", {"action": "click", "target": "@1", "modifiers": ["Shift"]}
     )
-    assert browser.called("click")[0] == (
-        "click",
-        ("a.first",),
-        {"modifiers": ["Shift"], "timeout": 10.0},
-    )
+    _, args, sent = browser.called("click")[0]
+    assert args == ("a.first",) and sent["modifiers"] == ["Shift"]
+    assert 9 < sent["timeout"] <= 10
     text = text_of(result)
     assert "navigated: true" in text and "changed: true" in text and "hint:" not in text
     assert '[@1] link "x"' in text  # refreshed
@@ -1051,18 +1077,18 @@ async def test_ref_fails_when_its_element_changed_under_the_same_url(client, fak
     browser = fakes.browsers[0]
     renamed = dict(browser.walk["items"][0], name="Delete account")
     browser.walk = {"items": [renamed], "total": 1}
-    single = error_of(
-        await client.call_tool("surfsky_act", {"action": "click", "target": "@1"})
-    )
-    assert single["code"] == "stale_ref"
-    assert single["message"] == "@1 changed since the snapshot"
     read = await client.call_tool("surfsky_read", {"selector": "@1"})
     assert error_of(read)["code"] == "stale_ref"
-    first = await client.call_tool(
-        "surfsky_act", {"steps": [{"action": "click", "target": "@1"}]}
-    )
+    click = {"action": "click", "target": "@1"}
+    first = await client.call_tool("surfsky_act", {"steps": [click]})
     assert first.is_error and first.structured_content is None
     assert text_of(first).startswith("error [stale_ref] at step 1 of 1 (click):")
+    # the failure's snapshot renewed the refs
+    browser.walk = {"items": [dict(renamed, name="Delete all")], "total": 1}
+    single = await client.call_tool("surfsky_act", click)
+    assert single.structured_content is None and "Delete all" in text_of(single)
+    assert error_of(single)["code"] == "stale_ref"
+    assert error_of(single)["message"] == "@1 changed since the snapshot"
     assert not browser.called("click")
 
 
@@ -1109,11 +1135,7 @@ async def test_act_inputs(client, fakes):
     await client.call_tool(
         "surfsky_act", {"action": "press", "key": "Enter", "snapshot": False}
     )
-    assert browser.keyboard.called("press")[0] == (
-        "press",
-        ("Enter",),
-        {"modifiers": None},
-    )
+    assert browser.keyboard.called("press")[0][1] == ("Enter",)
     await client.call_tool(
         "surfsky_act",
         {
@@ -1134,7 +1156,29 @@ async def test_act_inputs(client, fakes):
     await client.call_tool(
         "surfsky_act", {"action": "scroll", "target": "#footer", "snapshot": False}
     )
-    assert browser.called("scroll_into_view")[0][1] == ("#footer",)
+    assert len(browser.called("scroll")) == 1
+
+
+async def test_act_reads_the_page_once_before_a_click_on_a_ready_target(client, fakes):
+    await client.call_tool("surfsky_navigate", {"url": "https://e.test/"})
+    browser = fakes.browsers[0]
+    browser.calls.clear()
+    await client.call_tool("surfsky_act", {"action": "click", "target": "#go"})
+    assert [call[0] for call in browser.calls][:2] == ["evaluate", "click"]
+
+
+async def test_act_waits_for_a_target_within_the_limit_of_the_call(
+    client, fakes, monkeypatch
+):
+    monkeypatch.setattr("surfsky_mcp.tools.STEPS_TIMEOUT", 0.6)
+    await client.call_tool("surfsky_navigate", {"url": "https://e.test/"})
+    browser = fakes.browsers[0]
+    browser.targets = [COVERED] * 1000
+    click = {"action": "click", "target": "#go"}
+    steps = {"steps": [{"action": "press", "key": "Tab"}, click], "timeout": 30}
+    result = await client.call_tool("surfsky_act", steps)
+    assert "#go is covered by another element" in text_of(result)
+    assert not browser.called("click")
 
 
 async def test_act_typing_is_retried_only_when_nothing_was_typed(
@@ -1339,13 +1383,10 @@ async def test_act_timeout_is_for_the_element_and_not_for_the_action(client, fak
     select = {"action": "select", "target": "#s", "value": "two", "timeout": 0.05}
     assert not (await client.call_tool("surfsky_act", select)).is_error
 
-    async def wait_for_selector(selector, *, timeout):
-        raise BrowserTimeoutError(f"{selector!r} was not visible within {timeout} s")
-
-    browser.wait_for_selector = wait_for_selector
+    browser.targets = [{"state": "hidden"}] * 9
     error = error_of(await client.call_tool("surfsky_act", fill))
-    assert error["code"] == "timeout" and browser.called("fill") == []
-    assert error["message"] == "@1 was not visible within 0.05 s"
+    assert error["code"] == "not_found" and browser.called("fill") == []
+    assert error["message"] == "@1 is not visible (waited 0.05 s)"
 
 
 async def test_act_runs_steps_in_order_with_one_result(client, fakes):
@@ -1427,7 +1468,7 @@ async def test_act_step_failure_names_the_step_when_the_page_cannot_be_read(
 async def test_act_starts_no_step_after_the_time_limit(client, fakes, monkeypatch):
     from surfsky_mcp import tools
 
-    monkeypatch.setattr(tools, "STEPS_TIMEOUT", 0.2)  # less than one wait_for_load
+    monkeypatch.setattr(tools, "STEPS_TIMEOUT", 0.5)
     await client.call_tool("surfsky_navigate", {"url": "https://e.test/"})
     browser = fakes.browsers[0]
     press = {"action": "press", "key": "Tab"}
@@ -1611,6 +1652,19 @@ async def test_scrape_goes_to_the_scraping_api_by_default(client, fakes):
     assert "## links\nhttps://e.test/x\n</untrusted" in text_of(result)
     assert "# Hi" in text_of(result)
     assert result.content[1].mime_type == "image/jpeg"
+
+
+async def test_scrape_reports_a_pdf_by_the_type_the_scraping_api_gives(client, fakes):
+    page = await client.call_tool("surfsky_scrape", {"url": "e.test/paper.pdf"})
+    assert "note" not in header_of(page)
+    fakes.client.content_type = "application/pdf"
+    fakes.client.challenge = ScrapeChallenge(
+        kind="challenge_page", solved=True, cost="0.001"
+    )
+    pdf = await client.call_tool("surfsky_scrape", {"url": "e.test/paper"})
+    assert header_of(pdf)["note"] == (
+        "challenge_page met, solved; the page is a PDF; its text is not returned"
+    )
 
 
 async def test_scrape_with_a_proxy_kind_or_location_stays_on_the_scraping_api(
