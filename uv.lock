@@ -761,7 +761,7 @@ wheels = [
 
 [[package]]
 name = "surfsky"
-version = "0.1.6"
+version = "0.1.7"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "anyio" },
@@ -770,14 +770,14 @@ dependencies = [
     { name = "tenacity" },
     { name = "websockets" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/6d/4a/c1710695dd03775983dcde2ef7cd2465d5b427539455d618544fee87efa4/surfsky-0.1.6.tar.gz", hash = "sha256:5cd4b4c69cba8916c9ae0ee6a812f8ca2c1ac251970f0e32a9fe230d2c4192fb", size = 94590, upload-time = "2026-12-24T22:05:34.31Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/ba/bc/95ffe0de4f95a46927023bba7ba3713400683cd46613f5463ac469328068/surfsky-0.1.7.tar.gz", hash = "sha256:d5866678d974411945701213d12b1d1b27f1739f6d02296a5a74341b8a726af8", size = 95399, upload-time = "2026-12-26T19:44:16.094Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/00/31/248e85b91be9d6335a6372b61812d462c73593b293707e869c1dc30c9ef6/surfsky-0.1.6-py3-none-any.whl", hash = "sha256:e28b961de124fc06d9308731b4bfe5eefa9de0171388ad5d182e5c1dc85b9df5", size = 46118, upload-time = "2026-12-24T22:05:33.262Z" },
+    { url = "https://files.pythonhosted.org/packages/6d/e4/44eb9d98fac474828ab8a3a0919cd0103babf6292d7db298dc4b22ab1bb7/surfsky-0.1.7-py3-none-any.whl", hash = "sha256:96ce5ae908cddcbb9240fa13bf7e4244947f18388fddf7576eac1bed3f4244be", size = 46269, upload-time = "2026-12-26T19:44:15.304Z" },
 ]
 
 [[package]]
 name = "surfsky-cli"
-version = "0.0.22"
+version = "0.0.24"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "anyio" },
@@ -787,9 +787,9 @@ dependencies = [
     { name = "pydantic" },
     { name = "surfsky" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/11/48/5df2c5fea26a4cb1f43dd33fb54462f69d8e4e6b951a818d4e237c9967ff/surfsky_cli-0.0.22.tar.gz", hash = "sha256:9a528bc87d76304e104481fd2f71cdf9b777997405be57c29a6933ff5df64831", size = 72126, upload-time = "2026-12-24T22:12:49.163Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/ca/8d/fa1c5c0515e1aa52a45feac39a711924f17fe3a98a47d5bfdd0e1a239a4c/surfsky_cli-0.0.24.tar.gz", hash = "sha256:c4c956a7e90b82bed665cdeb5f3b0d35e339a4bde123964a8df795c9c359f887", size = 73249, upload-time = "2026-12-26T20:20:58.405Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/ef/18/5c7fb73daf932f8441a088cf585c26f40aff6a8827aacb795341c1976bdb/surfsky_cli-0.0.22-py3-none-any.whl", hash = "sha256:d042308613bc05aa926101ce6d5996e23703aa9023277fc9731c196a1a32a86f", size = 50301, upload-time = "2026-12-24T22:12:48.265Z" },
+    { url = "https://files.pythonhosted.org/packages/a8/b9/e75eea81c58bf18fdbde0f9b7951b6a175e370552fbc8bedf2b3b0461dfb/surfsky_cli-0.0.24-py3-none-any.whl", hash = "sha256:b3067fc3e9d8a1e5082aa62eb886e78c32cdcc7931cd2ca11a9fca1db90347c3", size = 51361, upload-time = "2026-12-26T20:20:57.223Z" },
 ]
 
 [[package]]
@@ -816,8 +816,8 @@ requires-dist = [
     { name = "anyio", specifier = ">=4.4" },
     { name = "httpx2", specifier = ">=2.5" },
     { name = "mcp", specifier = ">=2.2,<2.5" },
-    { name = "surfsky", specifier = "==0.1.6" },
-    { name = "surfsky-cli", specifier = "==0.0.22" },
+    { name = "surfsky", specifier = "==0.1.7" },
+    { name = "surfsky-cli", specifier = "==0.0.24" },
 ]
 
 [package.metadata.requires-dev]
